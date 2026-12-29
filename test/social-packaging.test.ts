@@ -45,6 +45,19 @@ describe('engaging grounded social packaging',()=>{
   mock.mockRejectedValue(new Error('429'));const unavailable=await selectWithEditorialRecovery(adapter(),transcript);
   expect(unavailable.reviewed.clips).toHaveLength(1);expect(mock).toHaveBeenCalledTimes(2);
  });
+ it('rejects context-free engagement bait and unrelated tags while accepting relevant creative variants',async()=>{
+  const mock=vi.fn().mockResolvedValueOnce(response({...packaging,socialCaption:'¿Qué opinas?'}))
+    .mockResolvedValueOnce(response({...packaging,hashtags:['#montañas','#bicicletas','#tecnologia']}))
+    .mockResolvedValueOnce(response(packaging));
+  vi.stubGlobal('fetch',mock);
+  const badCaption=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(badCaption.reviewed.clips[0].socialCaption).not.toBe('¿Qué opinas?');
+  const badTags=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(badTags.reviewed.clips[0].hashtags).not.toContain('#bicicletas');
+  const good=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(good.reviewed.clips[0].socialCaption).toBe(packaging.socialCaption);
+  expect(mock).toHaveBeenCalledTimes(3);
+ });
  it('retains every word, uses punctuation-aware cues and actual timed semantic accents',async()=>{
   const clip={...deterministicShortClip(transcript)!.clips[0],...packaging};
   const cues=buildCaptionCues(transcript.words,clip);
@@ -58,6 +71,7 @@ describe('engaging grounded social packaging',()=>{
     const subtitle=await readFile(ass,'utf8');
     expect(subtitle).toContain('\\t(0,100,');
     expect(subtitle).toContain('vacaciones.');
+    expect(subtitle).toMatch(/HydraHook,,0,0,0,,.*\\fs(?:5[0-9]|6[0-9])/);
   }finally{await rm(dir,{recursive:true,force:true});}
  });
 });

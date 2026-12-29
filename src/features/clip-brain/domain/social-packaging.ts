@@ -29,13 +29,26 @@ export function fallbackPackaging(transcript: Transcript, clip: ClipCandidate): 
   const words=spokenWords(transcript,clip);
   if (!words.length) return {...clip,hashtags:normalizeHashtags(clip.hashtags)};
   const keywords=contextualKeywords(words);
-  const ending=words.slice(-Math.min(8,words.length)).join(' ').slice(0,100).replace(/[.!?…]+$/,'');
+  const ending=words.slice(-Math.min(8,Math.max(1,Math.floor(words.length*.6)))).join(' ').slice(0,100).replace(/[.!?…]+$/,'');
   const opening=words.slice(0,6).join(' ').slice(0,80);
   const question=words.findIndex(w=>/[?]$/.test(w));
   const asked=question>=0? words.slice(Math.max(0,question-10),question+1).join(' '):'';
   return {...clip,title:opening,hook:opening,
-    socialCaption:asked && asked!==opening ? asked : ending || opening,
+    socialCaption:asked && plain(asked)!==plain(opening) && plain(asked)!==plain(words.join(' ')) ? asked : ending || opening,
     hashtags:normalizeHashtags(keywords), emphasisTerms:keywords.slice(0,3)};
+}
+
+
+function genericBait(text:string): boolean {
+  const stripped=plain(text);
+  return /^(que opinas|que piensas|que te parece|estas de acuerdo|comenta|comenta abajo|comenta si estas de acuerdo|deja tu comentario|dale like|dale me gusta|comparte|comenta y comparte|comenta y dale like|comenta tu opinion|tu que opinas|y tu que opinas|cuentame que opinas|que opinan ustedes)( y (comenta|comparte|dale like))?$/.test(stripped);
+}
+function topicalTag(tag:string, words:string[]):boolean {
+  const t=normalized(tag);
+  if(t.length<4) return false;
+  return words.map(normalized).filter(w=>w.length>=4 && !stop.has(w))
+    .some(w=>w===t || w.length>=5 && (t.startsWith(w)||w.startsWith(t)) && Math.abs(w.length-t.length)<=5 ||
+      t===w+'s'||w===t+'s'||t===w+'es'||w===t+'es');
 }
 
 export function validatePackaging(raw: unknown, transcript: Transcript, clip: ClipCandidate): ClipCandidate | undefined {
@@ -46,8 +59,8 @@ export function validatePackaging(raw: unknown, transcript: Transcript, clip: Cl
   if(x.title.length>80 || x.hook.length>80 || x.socialCaption.length>300 || x.hashtags.length>5 || x.emphasisTerms.length>6 ||
     !x.hashtags.every(t=>typeof t==='string') || !x.emphasisTerms.every(t=>typeof t==='string')) return;
   const hashtags=normalizeHashtags(x.hashtags as string[]);
-  if(hashtags.length<3) return;
   const words=spokenWords(transcript,clip);
+  if(hashtags.length<3 || !hashtags.some(tag=>topicalTag(tag,words)) || genericBait(x.socialCaption)) return;
   const spoken=new Set(words.map(normalized));
   const emphasisTerms=(x.emphasisTerms as string[]).filter(term=>term.length<=40 && term.trim().split(/\s+/).every(word=>spoken.has(normalized(word))));
   const caption=plain(x.socialCaption);
@@ -63,9 +76,9 @@ export function repairSocialPackaging(transcript: Transcript, clip: ClipCandidat
   const fallback=fallbackPackaging(transcript,clip);
   const tags=normalizeHashtags(clip.hashtags);
   const caption=plain(clip.socialCaption);
-  const duplicated=caption===plain(clip.hook)||caption===plain(clip.title)||caption===plain(words.join(' '));
+  const duplicated=caption===plain(clip.hook)||caption===plain(clip.title)||caption===plain(words.join(' '))||genericBait(clip.socialCaption);
   return {...clip,
-    hashtags:tags.length>=3?tags:normalizeHashtags([...tags,...fallback.hashtags]).slice(0,Math.max(3,tags.length)),
+    hashtags:tags.some(tag=>topicalTag(tag,words)) ? (tags.length>=3?tags:normalizeHashtags([...tags,...fallback.hashtags]).slice(0,3)) : fallback.hashtags,
     socialCaption:duplicated?fallback.socialCaption:clip.socialCaption,
   };
 }

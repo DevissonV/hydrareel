@@ -153,7 +153,7 @@ export async function selectWithEditorialRecovery(
     if (transcript.words.filter(w=>w.start>=clip.startSeconds && w.end<=clip.endSeconds).length < 5) return direct;
     try {
       const packaged=await brain.packageShort(transcript,clip);
-      return {clips:[packaged.clip],usage:{...direct.usage as object,packaging:packaged.usage,editorialAiCalls:1}};
+      return {clips:[packaged.clip],usage:{...direct.usage as object,packaging:packaged.usage,editorialAiCalls:(packaged.usage as any)?.mode==='fallback'?0:1}};
     } catch {
       return {...direct,usage:{...direct.usage as object,packaging:'unavailable',editorialAiCalls:1}};
     }

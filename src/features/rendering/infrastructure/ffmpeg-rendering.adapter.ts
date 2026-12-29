@@ -68,9 +68,9 @@ function emphasisTokens(terms: string[]): Set<string> {
 }
 
 function wrapTokens(tokens: string[]): string {
-  if (tokens.length <= 2) return tokens.join(' ');
+  if (tokens.length < 2) return tokens.join(' ');
   const visible = tokens.join(' ').replace(/\{[^}]+\}/g, '');
-  if (visible.length <= 22) return tokens.join(' ');
+  if (visible.length <= 17) return tokens.join(' ');
 
   let bestBreak = 1;
   let bestDelta = Number.POSITIVE_INFINITY;
@@ -238,8 +238,17 @@ function captionPalette(style: CaptionStyle) {
   return { fontSize: 68, accent: '&H0079D4FF', outline: 6, shadow: 1, back: '&H801B1124', hook: '&H0099DBFF' };
 }
 
+// Estimate the actual proportional DejaVu Sans Bold advance rather than
+// treating every glyph as a full em. Conservative reserves include outlines.
+function glyphUnits(line: string): number {
+  return [...line.replace(/\{[^}]+\}/g,'')].reduce((sum,ch) => sum + (
+    /[ilI1.,!:' ]/.test(ch) ? .46 : /[MWmw@%&]/.test(ch) ? 1.05 :
+    /[A-ZÁÉÍÓÚÑ]/.test(ch) ? .9 : /[\p{L}\p{N}]/u.test(ch) ? .76 : 1.15
+  ),0);
+}
+
 function fitCaptionFont(cue: CaptionCue, style: CaptionStyle, role: EditorialRole, maxWidth: number): number {
-  const longest = Math.max(...cue.text.split('\\N').map(line => [...line].length));
+  const longest = Math.max(...cue.text.split('\\N').map(glyphUnits));
   // Conservative advance (one em per glyph); leave a margin for outline and pulse.
   const maxFont = Math.floor((maxWidth - 48) / Math.max(1, longest));
   return Math.max(12, Math.min(maxFont, captionPalette(style).fontSize + (role === 'PUNCHLINE' ? 12 : role === 'DIALOGUE' ? 0 : 6)));
@@ -288,8 +297,8 @@ function hookPresentation(
   }
 
   const visible = words.join(' ');
-  const fontSize = visible.length <= 34 ? 52 : visible.length <= 52 ? 46 : 40;
-  if (words.length <= 4 || visible.length <= 30) {
+  const fontSize = visible.length <= 34 ? 64 : visible.length <= 52 ? 58 : 52;
+  if (words.length <= 1 || visible.length <= 18) {
     return { text: words.map(escapeAss).join(' '), fontSize };
   }
 
@@ -503,7 +512,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         composition.hook.maxWords,
         composition.hook.maxChars,
       );
-      const hookMax = Math.max(...hook.text.split('\\N').map(line => [...line].length));
+      const hookMax = Math.max(...hook.text.split('\\N').map(glyphUnits));
       const hookSize = Math.max(12, Math.min(hook.fontSize, Math.floor((composition.hook.maxWidth - 28) / Math.max(1, hookMax))));
       events.push(
         `Dialogue: 1,0:00:00.00,${assTime(hookEnd)},HydraHook,,0,0,0,,{\\an8\\pos(${composition.hook.x},${composition.hook.y})\\fs${hookSize}\\fad(100,160)}${hook.text}`,
