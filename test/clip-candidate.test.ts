@@ -54,14 +54,14 @@ describe('clip policy and candidate validation', () => {
     expect(result[0].hook).toHaveLength(180);
     expect(result[0].reason).toHaveLength(300);
     expect(result[0].socialCaption).toHaveLength(600);
-    expect(result[0].hashtags).toEqual(['#viral', '#fyp', '#uno', '#dos', '#reels']);
+    expect(result[0].hashtags).toEqual(['#uno', '#dos']);
     expect(result[0].emphasisTerms).toEqual(['dinero', 'riesgo']);
   });
 
-  it('siempre deja cinco hashtags con viral y fyp', () => {
+  it('conserva hashtags relevantes sin relleno', () => {
     expect(normalizeHashtags(['Humor', '#Barbería', '#Clientes', '#viral', '#humor']))
-      .toEqual(['#viral', '#fyp', '#Humor', '#Barbería', '#Clientes']);
-    expect(normalizeHashtags([])).toEqual(['#viral', '#fyp', '#reels', '#shorts', '#contenido']);
+      .toEqual(['#Humor', '#Barbería', '#Clientes']);
+    expect(normalizeHashtags([])).toEqual([]);
   });
 
   it('rechaza JSON inválido', () => {
