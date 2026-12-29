@@ -271,7 +271,9 @@ export class ProcessJobUseCase implements OnModuleInit {
           ...this.editorialReasons((job.usage.analysis as any)?.editorialReview),
           ...this.editorialReasons(recovery?.reviewed.usage),
         ].slice(0, 3);
-        const message = reasons.length
+        const message = transcript.duration < 8
+          ? 'El video es muy corto o no contiene suficientes palabras con timestamps para editar un fragmento útil.'
+          : reasons.length
           ? 'Hydra no encontró clips publicables después de una revisión adicional. Motivos: ' + reasons.join(' | ')
           : 'Hydra revisó el video dos veces y no encontró un momento que cumpliera los criterios editoriales.';
         job.error = message.slice(0, 700);
