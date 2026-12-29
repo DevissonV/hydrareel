@@ -9,6 +9,31 @@ export interface EditorialSelectionResult {
 }
 
 /**
+ * A deterministic last resort for short spoken footage when selection yields
+ * nothing. Use only real timed words; never invent captions or fill silence.
+ */
+export function shortTranscriptFallback(transcript: Transcript): ClipBrainResult | undefined {
+  if (!Number.isFinite(transcript.duration) || transcript.duration < 2 || transcript.duration >= 60) return;
+  const words = transcript.words.filter(w => w.word.trim() && Number.isFinite(w.start) &&
+    Number.isFinite(w.end) && w.start >= 0 && w.end > w.start && w.end <= transcript.duration)
+    .sort((a, b) => a.start - b.start);
+  for (let i = 0; i + 2 < words.length; i++) {
+    const start = Math.max(0, words[i].start - 0.25);
+    const included = words.slice(i).filter(w => w.end <= Math.min(transcript.duration, start + 30));
+    if (included.length < 3) continue;
+    const end = Math.min(transcript.duration, start + 30, Math.max(start + 2, included.at(-1)!.end + 0.25));
+    if (end - start < 2) continue;
+    const phrase = included.slice(0, 6).map(w => w.word.trim()).join(' ').slice(0, 100);
+    return {
+      clips: [{ startSeconds: start, endSeconds: end, title: phrase, hook: phrase,
+        reason: 'Recuperación técnica de fragmento hablado; sin aprobación editorial.',
+        socialCaption: phrase, score: 0, emphasisTerms: [], hashtags: ['#video', '#shorts'] }],
+      usage: { mode: 'best_effort', reason: 'short_timed_transcript_fallback' },
+    };
+  }
+}
+
+/**
  * Editorial score is a ranking signal, not a reason to discard usable footage.
  * Recover ONE already-selected moment only when it contains speech and its
  * word-aligned bounds are technically valid. Rendering, TikTok safe zones and
@@ -65,11 +90,16 @@ export async function selectWithEditorialRecovery(
   transcript: Transcript,
   visualContext?: string,
 ): Promise<EditorialSelectionResult> {
+  const localFallback = shortTranscriptFallback(transcript);
+  if (transcript.duration < 8) {
+    const skipped = { clips: [], usage: { skipped: 'below_ai_selection_minimum' } };
+    return { selected: skipped, reviewed: localFallback ?? skipped };
+  }
   const selected = await brain.select(transcript, visualContext);
   const reviewed = await brain.review(transcript, selected.clips);
   if (reviewed.clips.length) return { selected, reviewed };
 
-  const rescue = bestEffortClip(transcript, selected.clips);
+  const rescue = bestEffortClip(transcript, selected.clips) ?? localFallback;
   if (transcript.duration < 60 && rescue) {
     return {
       selected, reviewed: rescue,

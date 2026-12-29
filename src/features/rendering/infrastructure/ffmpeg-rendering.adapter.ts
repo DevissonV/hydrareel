@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { writeFile } from 'node:fs/promises';
 import {
   CaptionOptions,
@@ -23,7 +24,7 @@ function run(command: string, args: string[], signal?: AbortSignal): Promise<voi
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], signal });
     let stderr = '';
-    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-3500); });
     child.once('error', reject);
     child.once('close', (code, signal) => code === 0
       ? resolve()
@@ -383,6 +384,27 @@ export function buildRenderArgs(
   ];
 }
 
+/** Verify the actual output before any caller may upload it. */
+export async function verifyRenderedMp4(file: string, expectedSeconds: number, signal?: AbortSignal): Promise<void> {
+  const { stdout } = await promisify(execFile)('ffprobe', [
+    '-v', 'error', '-show_streams', '-show_format', '-of', 'json', file,
+  ], { signal, maxBuffer: 512 * 1024 });
+  const info = JSON.parse(stdout);
+  const video = info.streams?.find((stream: any) => stream.codec_type === 'video');
+  const audio = info.streams?.find((stream: any) => stream.codec_type === 'audio');
+  const duration = Number(info.format?.duration);
+  const tolerance = Math.max(0.75, expectedSeconds * 0.1);
+  if (!Number.isFinite(expectedSeconds) || expectedSeconds <= 0 || !Number.isFinite(duration) ||
+      duration <= 0 || Math.abs(duration - expectedSeconds) > tolerance ||
+      video?.codec_name !== 'h264' || video.width !== 1080 || video.height !== 1920 ||
+      audio?.codec_name !== 'aac' || !String(info.format?.format_name).split(',').includes('mp4')) {
+    throw new Error('MP4 generado no cumple duración, resolución o códecs esperados');
+  }
+  // Decode both streams with bounded FFmpeg threading; nonzero exit rejects corrupt media.
+  await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-xerror',
+    '-threads', '1', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], signal);
+}
+
 @Injectable()
 export class FfmpegRenderingAdapter implements RenderingPort {
   createPlan(
@@ -407,9 +429,10 @@ export class FfmpegRenderingAdapter implements RenderingPort {
     );
     const style = options.captionStyle ?? composition.identity;
     const allCues = buildCaptionCues(transcript.words, clip);
-    const hookEnd = options.hook?.trim()
+    let hookEnd = options.hook?.trim()
       ? Math.min(composition.hook.durationSeconds, plan.outputDuration)
       : 0;
+    if (allCues.length && !allCues.some(cue => cue.start >= hookEnd + 0.12)) hookEnd = 0;
     const cues = allCues
       .map((cue, index) => ({
         cue,
@@ -418,7 +441,7 @@ export class FfmpegRenderingAdapter implements RenderingPort {
       }))
       .filter(({ cue, index, role }) =>
         shouldRenderCue(composition.captionPolicy, role, index) &&
-        cue.start >= hookEnd + 0.12,
+        (hookEnd === 0 || cue.start >= hookEnd + 0.12),
       );
 
     const header = `[Script Info]
@@ -453,7 +476,8 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     }
 
     let renderedCueCount = 0;
-    for (const item of cues) {
+    const renderCues = cues.length || hookEnd > 0 ? cues : allCues.map((cue, index) => ({ cue, index, role: 'DIALOGUE' as const }));
+    for (const item of renderCues) {
       const cue = item.cue;
       const sourceStart = clip.startSeconds + cue.start;
       const sourceEnd = clip.startSeconds + cue.end;
@@ -480,5 +504,6 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     options: RenderOptions,
   ): Promise<void> {
     await run('ffmpeg', buildRenderArgs(source, destination, subtitlesPath, clip, options), options.signal);
+    await verifyRenderedMp4(destination, options.plan?.outputDuration ?? clip.endSeconds - clip.startSeconds, options.signal);
   }
 }

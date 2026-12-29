@@ -13,7 +13,7 @@ import { RenderGate } from './render-gate';
 import { JOB_REPOSITORY, JobRepository } from './job.repository';
 import { normalizeProjectMetrics, ProjectMetrics } from '../domain/project-metrics';
 import { buildLayoutPreflight } from '../../rendering/domain/composition';
-import { bestEffortClip } from './editorial-recovery';
+import { bestEffortClip, shortTranscriptFallback } from './editorial-recovery';
 import { HeavyWorkQueue } from './heavy-work-queue';
 
 type RegenerateMode = 'shorter' | 'longer' | 'alternative' | 'restyle';
@@ -324,14 +324,15 @@ export class RegenerateClipUseCase {
 
       if (!pool.length && (!exhausted || recoverEmptyProject)) {
         const more = recoverEmptyProject
-          ? await this.clipBrain.select(transcript)
+          ? (transcript.duration < 8 ? { clips: [] } : await this.clipBrain.select(transcript))
           : await this.clipBrain.selectMore(transcript, existingCandidates, 4);
         pool = more.clips.filter(stillUnique);
         exhausted = recoverEmptyProject ? false : more.clips.length < 4;
         if (recoverEmptyProject) bestEffortAttempted = true;
       }
 
-      if (!pool.length) {
+      const localFallback = !manifest.clips.length ? shortTranscriptFallback(transcript) : undefined;
+      if (!pool.length && !localFallback) {
         manifest.editorialCache = {
           candidates: [],
           exhausted: true,
@@ -344,10 +345,10 @@ export class RegenerateClipUseCase {
 
       // Manual discovery must pass the same editorial gate as the initial run.
       // Review before any source download or FFmpeg work to avoid wasted resources.
-      const approved = await this.clipBrain.review(transcript, pool.slice(0, 4));
+      const approved = pool.length ? await this.clipBrain.review(transcript, pool.slice(0, 4)) : { clips: [] };
       const renderable = approved.clips.length
         ? approved.clips
-        : !manifest.clips.length ? bestEffortClip(transcript, pool.slice(0, 4))?.clips ?? [] : [];
+        : !manifest.clips.length ? (bestEffortClip(transcript, pool.slice(0, 4)) ?? localFallback)?.clips ?? [] : [];
       const candidatesToRender = renderable.slice(0, 2).filter(stillUnique);
       const remainingCandidates = approved.clips.slice(2).filter(stillUnique);
       if (!candidatesToRender.length) {
