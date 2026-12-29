@@ -13,7 +13,7 @@ import { RenderGate } from './render-gate';
 import { JOB_REPOSITORY, JobRepository } from './job.repository';
 import { normalizeProjectMetrics, ProjectMetrics } from '../domain/project-metrics';
 import { buildLayoutPreflight } from '../../rendering/domain/composition';
-import { bestEffortClip, shortTranscriptFallback } from './editorial-recovery';
+import { bestEffortClip, shortTranscriptFallback, deterministicShortClip, canReuseApprovedCandidates, approvalTranscriptHash } from './editorial-recovery';
 import { HeavyWorkQueue } from './heavy-work-queue';
 
 type RegenerateMode = 'shorter' | 'longer' | 'alternative' | 'restyle';
@@ -33,6 +33,7 @@ interface LibraryManifest {
     exhausted: boolean;
     updatedAt: string;
     bestEffortAttempted?: boolean;
+    approvedTranscriptHash?: string;
   };
 }
 
@@ -316,22 +317,32 @@ export class RegenerateClipUseCase {
         existingCandidates.every((current) => overlapRatio(candidate, current) < 0.25);
 
       let pool = (manifest.editorialCache?.candidates ?? []).filter(stillUnique);
+      let cachedApproved = canReuseApprovedCandidates(pool, manifest.editorialCache?.approvedTranscriptHash, transcript);
       let exhausted = manifest.editorialCache?.exhausted ?? false;
       let bestEffortAttempted = manifest.editorialCache?.bestEffortAttempted ?? false;
       // Historic NO_CLIPS jobs can be rescued from the original source without
       // another upload. Give previously exhausted jobs one new bounded attempt.
       const recoverEmptyProject = !manifest.clips.length && !bestEffortAttempted;
 
-      if (!pool.length && (!exhausted || recoverEmptyProject)) {
+      const deterministic = !manifest.clips.length ? deterministicShortClip(transcript) : undefined;
+      // When a short spoken source has no timed speech outside existing clips,
+      // asking for another semantic moment would only repeat the content.
+      const allShortSpeechCovered = transcript.duration <= 30 && existingCandidates.length > 0 &&
+        transcript.words.some(w => w.word.trim()) && transcript.words.filter(w=>w.word.trim()).every(
+          w=>existingCandidates.some(clip=>w.start>=clip.startSeconds && w.end<=clip.endSeconds));
+      if (allShortSpeechCovered) { pool = []; exhausted = true; }
+      if (deterministic) pool = [];
+      if (!pool.length && (!exhausted || recoverEmptyProject) && !deterministic) {
         const more = recoverEmptyProject
           ? (transcript.duration < 8 ? { clips: [] } : await this.clipBrain.select(transcript))
           : await this.clipBrain.selectMore(transcript, existingCandidates, 4);
         pool = more.clips.filter(stillUnique);
+        cachedApproved = false;
         exhausted = recoverEmptyProject ? false : more.clips.length < 4;
         if (recoverEmptyProject) bestEffortAttempted = true;
       }
 
-      const localFallback = !manifest.clips.length ? shortTranscriptFallback(transcript) : undefined;
+      const localFallback = !manifest.clips.length ? deterministic ?? shortTranscriptFallback(transcript) : undefined;
       if (!pool.length && !localFallback) {
         manifest.editorialCache = {
           candidates: [],
@@ -345,7 +356,7 @@ export class RegenerateClipUseCase {
 
       // Manual discovery must pass the same editorial gate as the initial run.
       // Review before any source download or FFmpeg work to avoid wasted resources.
-      const approved = pool.length ? await this.clipBrain.review(transcript, pool.slice(0, 4)) : { clips: [] };
+      const approved = cachedApproved ? { clips: pool } : pool.length ? await this.clipBrain.review(transcript, pool.slice(0, 4)) : { clips: [] };
       const renderable = approved.clips.length
         ? approved.clips
         : !manifest.clips.length ? (bestEffortClip(transcript, pool.slice(0, 4)) ?? localFallback)?.clips ?? [] : [];
@@ -434,6 +445,7 @@ export class RegenerateClipUseCase {
       manifest.completedAt = new Date().toISOString();
       manifest.editorialCache = {
         candidates: remainingCandidates,
+        approvedTranscriptHash: approvalTranscriptHash(transcript),
         exhausted,
         bestEffortAttempted,
         updatedAt: new Date().toISOString(),

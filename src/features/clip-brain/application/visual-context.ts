@@ -43,6 +43,7 @@ export async function inspectVisualContext(
     }
     const response = await fetch(`${config.openaiBaseUrl}/responses`, {
       method: 'POST',
+      signal: AbortSignal.timeout(20_000),
       headers: { Authorization: `Bearer ${config.openaiApiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: config.openaiClipModel,

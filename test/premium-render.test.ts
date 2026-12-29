@@ -32,6 +32,23 @@ describe('premium native composition',()=>{
     expect(ranges.some(r=>r.activeIndex===0)).toBe(true);
     expect(ranges.every((r,i)=>r.end>r.start && (i===0 || r.start>=ranges[i-1].end))).toBe(true);
   });
+  it('remaps motion and active word highlights after a silence cut with nonzero source start',()=>{
+    const afterPause={text:'start then story clear',duration:12,model:'test',
+      words:[{word:'start',start:2.1,end:2.5},{word:'then',start:2.6,end:3},
+        {word:'story',start:6,end:6.4},{word:'clear',start:6.5,end:6.8}],
+      segments:[{start:2,end:7,text:'start then story clear'}]};
+    const cutClip={...clip,startSeconds:2,endSeconds:8,emphasisTerms:['story']};
+    const cutPlan=buildMagicEditPlan(afterPause,cutClip);
+    expect(cutPlan.silenceCuts).toBe(1);
+    expect(cutPlan.removedSeconds).toBeGreaterThan(2.5);
+    expect(cutPlan.punchIns).toHaveLength(1);
+    const storyCue=buildCaptionCues(afterPause.words,cutClip).find(c=>c.words.some(w=>w.word==='story'))!;
+    const ranges=kineticRanges(storyCue,cutClip,cutPlan);
+    const active=ranges.find(r=>r.activeIndex===storyCue.words.findIndex(w=>w.word==='story'))!;
+    expect(active.start).toBeCloseTo(6-2-cutPlan.removedSeconds,2);
+    expect(cutPlan.punchIns[0].start).toBeCloseTo(active.start-.18,2);
+    expect(active.end).toBeLessThan(cutPlan.outputDuration);
+  });
   it.skipIf(!hasFfmpeg)('renders 24fps portrait with actual motion and distinct word colors, preserves duration and decodes',async()=>{
     const dir=await mkdtemp(join(tmpdir(),'hydra-premium-test-'));
     try {
@@ -46,6 +63,7 @@ describe('premium native composition',()=>{
         files.push(await readFile(file,'utf8'));
       }
       expect(new Set(files).size).toBe(3);
+      expect(files.every(file=>!file.includes('Dialogue: 1,'))).toBe(true);
       await renderer.render(src,out,join(dir,'clean.ass'),clip,{sourceWidth:240,sourceHeight:426,plan:testPlan});
       expect(testPlan.punchIns.length).toBeGreaterThan(0); // no static fallback triggered
     } finally {await rm(dir,{recursive:true,force:true});}

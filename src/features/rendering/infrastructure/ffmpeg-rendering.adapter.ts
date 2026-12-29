@@ -407,7 +407,7 @@ export function buildRenderArgs(
     '-filter_complex', filters.join(';'),
     '-map', '[v]',
     '-map', '[a]',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
+    '-c:v', 'libx264', '-threads:v', '1', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '128k',
     '-movflags', '+faststart',
     destination,
@@ -463,7 +463,11 @@ export class FfmpegRenderingAdapter implements RenderingPort {
     let hookEnd = options.hook?.trim()
       ? Math.min(composition.hook.durationSeconds, plan.outputDuration)
       : 0;
-    if (plan.outputDuration < 4 && allCues.length) hookEnd = 0;
+    const hookTokens = (options.hook ?? '').split(/\s+/).map(normalizeWord).filter(Boolean);
+    const opening = allCues.flatMap(cue => cue.words).map(word => normalizeWord(word.word)).filter(Boolean);
+    const repeatedOpening = hookTokens.length >= 2 && hookTokens.every((token, i) => opening[i] === token);
+    // Avoid duplicating the same spoken sentence in both the top hook and caption.
+    if ((plan.outputDuration < 4 && allCues.length) || repeatedOpening) hookEnd = 0;
     const cues = allCues
       .map((cue, index) => ({
         cue,
