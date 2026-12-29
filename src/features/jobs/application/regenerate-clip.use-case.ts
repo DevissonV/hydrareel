@@ -303,7 +303,7 @@ export class RegenerateClipUseCase {
         hook: clip.hook ?? clip.title,
         reason: clip.reason,
         socialCaption: clip.socialCaption ?? clip.reason,
-        hashtags: clip.hashtags?.length ? clip.hashtags : ['#viral', '#fyp', '#video', '#shorts', '#HydraReel'],
+        hashtags: clip.hashtags?.length ? clip.hashtags : [],
         emphasisTerms: clip.emphasisTerms ?? [],
         score: clip.score,
       }));

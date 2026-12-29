@@ -16,7 +16,7 @@ import { emptyProjectMetrics } from '../domain/project-metrics';
 import { buildLayoutPreflight } from '../../rendering/domain/composition';
 import { HeavyWorkQueue } from './heavy-work-queue';
 import { inspectVisualContext } from '../../clip-brain/application/visual-context';
-import { selectWithEditorialRecovery } from './editorial-recovery';
+import { approvalTranscriptHash, selectWithEditorialRecovery, ShortPackagingCache } from './editorial-recovery';
 import { watchMemoryPressure } from './memory-pressure';
 
 @Injectable()
@@ -208,6 +208,7 @@ export class ProcessJobUseCase implements OnModuleInit {
       const transcriptKey = `transcripts/${job.id}/transcript.json`;
       let transcript;
       let transcriptReused = false;
+      let shortPackagingCache: ShortPackagingCache | undefined;
       try {
         const cached = await this.storage.getJson<any>(transcriptKey);
         if (cached && (cached.segments?.length || cached.words?.length)) {
@@ -219,6 +220,7 @@ export class ProcessJobUseCase implements OnModuleInit {
             model: String(cached.model ?? 'whisper-1'),
             usage: cached.usage,
           };
+          shortPackagingCache = cached.shortPackagingCache;
           transcriptReused = true;
         }
       } catch {
@@ -247,7 +249,15 @@ export class ProcessJobUseCase implements OnModuleInit {
       const a0 = Date.now();
       const visualContext = await inspectVisualContext(sourcePath, transcript, this.config);
       jobLog(job.id, 'visual_context_checked', { enriched: Boolean(visualContext) });
-      const editorial = await selectWithEditorialRecovery(this.clipBrain, transcript, visualContext);
+      const editorial = await selectWithEditorialRecovery(this.clipBrain, transcript, visualContext, shortPackagingCache);
+      if ((editorial.reviewed.usage as any)?.packaging?.mode === 'semantic_packaging' && editorial.reviewed.clips.length===1) {
+        // Persist on the existing transcript record before rendering so retrying a failed
+        // export does not pay for the same social packaging again.
+        try {
+          await this.storage.putJson(transcriptKey, {jobId:job.id,...transcript,
+            shortPackagingCache:{version:1,transcriptHash:approvalTranscriptHash(transcript),clip:editorial.reviewed.clips[0]}});
+        } catch { jobLog(job.id,'short_packaging_cache_write_failed'); }
+      }
       const { selected, reviewed, recovery } = editorial;
       job.timings.analysisDurationMs = Date.now() - a0;
       job.usage.analysis = {
