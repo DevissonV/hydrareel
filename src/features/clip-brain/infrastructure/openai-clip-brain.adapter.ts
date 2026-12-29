@@ -129,7 +129,7 @@ export class OpenAiClipBrainAdapter implements ClipBrainPort {
       required: ['clips'],
       properties: {
         clips: {
-          type: 'array', minItems: 1, maxItems: policy.maxClips,
+          type: 'array', minItems: 0, maxItems: policy.maxClips,
           items: {
             type: 'object', additionalProperties: false,
             required: ['startSeconds', 'endSeconds', 'title', 'hook', 'reason', 'socialCaption', 'hashtags', 'emphasisTerms', 'score'],
@@ -152,7 +152,7 @@ export class OpenAiClipBrainAdapter implements ClipBrainPort {
     const { parsed, usage } = await this.structured(
       'hydrareel_clips',
       schema,
-      `Eres el editor principal de HydraReel y optimizas video corto para retención, comentarios y compartidos sin clickbait falso. Selecciona entre 1 y ${policy.maxClips} momentos realmente valiosos; nunca rellenes una cuota. Cada clip debe durar entre ${policy.minSeconds} y ${policy.maxSeconds} segundos. Debe entenderse sin contexto previo, comenzar en una idea natural y terminar después de que la idea, historia o payoff haya cerrado. Usa únicamente timestamps reales de la línea de tiempo. Si hay contexto visual, úsalo solo como evidencia suplementaria para valorar acciones o reacciones; nunca inventes eventos ni deduzcas una escena a partir de una sola imagen.
+      `Eres el editor principal de HydraReel y optimizas video corto para retención, comentarios y compartidos sin clickbait falso. Selecciona hasta ${policy.maxClips} momentos realmente valiosos; devuelve [] si ninguno merece publicarse, nunca rellenes una cuota. Cada clip debe durar entre ${policy.minSeconds} y ${policy.maxSeconds} segundos. Debe entenderse sin contexto previo, comenzar en una idea natural y terminar después de que la idea, historia o payoff haya cerrado. Usa únicamente timestamps reales de la línea de tiempo. Si hay contexto visual, úsalo solo como evidencia suplementaria para valorar acciones o reacciones; nunca inventes eventos ni deduzcas una escena a partir de una sola imagen.
 
 Prioriza momentos con una de estas fuerzas: sorpresa real, contraste, humor, opinión fuerte, tensión, transformación, dato inesperado, identidad aspiracional o payoff claro. Para el score 0-100 evalúa: hook inmediato 30 puntos, potencial de retención 25, payoff 20, potencial de comentario/compartido 15 y claridad sin contexto 10. No es una probabilidad de viralidad.
 
@@ -180,7 +180,6 @@ La meta no es sonar "viral" de forma artificial: debe sentirse como un post nati
       transcript.duration,
       policy.maxClips,
     );
-    if (!clips.length) throw new Error('Clip Brain no produjo candidatos válidos');
     return { clips, usage };
   }
 
@@ -277,7 +276,9 @@ Mantén packaging social-native: title <=80; hook corto para 1-3 segundos; socia
       this.config.maxClipSeconds,
       this.config.maxClipsPerJob,
     );
-    const timeline = transcript.segments.map((s, index) => ({ index, start: s.start, end: s.end, text: s.text }));
+    const timeline = transcript.segments.map((s, index) => ({ index, start: s.start, end: s.end, text: s.text }))
+      .filter(segment => clips.some(clip => segment.end > clip.startSeconds - 10 && segment.start < clip.endSeconds + 10));
+    const visibleIndices = new Set(timeline.map(segment => segment.index));
 
     const schema = {
       type: 'object',
@@ -342,8 +343,9 @@ Mantén packaging social-native: title <=80; hook corto para 1-3 segundos; socia
         continue;
       }
       const original = clips[index];
-      const bounds = wordSafeBounds(transcript, item.startSegmentIndex, item.endSegmentIndex);
-      const proposal = bounds ? validateAndNormalizeCandidates(
+      const bounds = visibleIndices.has(item.startSegmentIndex) && visibleIndices.has(item.endSegmentIndex)
+        ? wordSafeBounds(transcript, item.startSegmentIndex, item.endSegmentIndex) : undefined;
+      const proposal = bounds && bounds.startSeconds >= original.startSeconds - 10 && bounds.endSeconds <= original.endSeconds + 10 ? validateAndNormalizeCandidates(
         { clips: [{
           ...original,
           startSeconds: bounds.startSeconds,
@@ -395,6 +397,21 @@ Mantén packaging social-native: title <=80; hook corto para 1-3 segundos; socia
     );
     const timeline = transcript.segments.map((s, index) => ({ index, start: s.start, end: s.end, text: s.text }));
     const originalDuration = original.endSeconds - original.startSeconds;
+    if (mode === 'shorter') {
+      const inside = transcript.words.filter(w => w.word.trim() && w.end > original.startSeconds && w.start < original.endSeconds).sort((a,b)=>a.start-b.start);
+      const first = inside[0], last = inside.at(-1);
+      if (first && last && inside.length >= 3) {
+        const start = Math.max(original.startSeconds, first.start - .25);
+        const end = Math.min(original.endSeconds, last.end + .25);
+        const duration = end - start;
+        if (duration >= policy.minSeconds && duration <= policy.maxSeconds && duration <= originalDuration * .75 &&
+          transcript.segments.filter(seg => seg.text.trim() && seg.end > original.startSeconds && seg.start < original.endSeconds)
+            .every(seg => seg.start >= start && seg.end <= end)) {
+          return { clip: { ...original, startSeconds: start, endSeconds: end },
+            usage: { mode: 'deterministic_silence_trim', editorialAiCalls: 0 } };
+        }
+      }
+    }
 
     const schema = {
       type: 'object',

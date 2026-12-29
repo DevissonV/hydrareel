@@ -1,11 +1,27 @@
+import { createHash } from 'node:crypto';
 import { ClipBrainPort, ClipBrainResult } from '../../clip-brain/application/clip-brain.port';
-import { ClipCandidate, validateAndNormalizeCandidates } from '../../clip-brain/domain/clip-candidate';
+import { ClipCandidate, clipSelectionSchema, validateAndNormalizeCandidates } from '../../clip-brain/domain/clip-candidate';
 import { Transcript } from '../../transcription/domain/transcript';
 
 export interface EditorialSelectionResult {
   selected: ClipBrainResult;
   reviewed: ClipBrainResult;
   recovery?: { selected: ClipBrainResult; reviewed: ClipBrainResult; initialReview: ClipBrainResult };
+}
+
+/** Versioned provenance ties approved editorial cache to the exact spoken input. */
+export function approvalTranscriptHash(transcript: Transcript): string {
+  return createHash('sha256').update(JSON.stringify({
+    duration: transcript.duration, text: transcript.text, words: transcript.words, segments: transcript.segments,
+  })).digest('hex');
+}
+
+export function canReuseApprovedCandidates(candidates: ClipCandidate[], marker: string | undefined, transcript: Transcript): boolean {
+  if (!marker || marker !== approvalTranscriptHash(transcript) || !candidates.length) return false;
+  if (!clipSelectionSchema.safeParse({ clips: candidates }).success) return false;
+  return candidates.every(c => Number.isFinite(c.startSeconds) && Number.isFinite(c.endSeconds) &&
+    c.startSeconds >= 0 && c.endSeconds <= transcript.duration &&
+    c.endSeconds - c.startSeconds >= 8 && c.endSeconds - c.startSeconds <= 60);
 }
 
 /**
@@ -31,6 +47,36 @@ export function shortTranscriptFallback(transcript: Transcript): ClipBrainResult
       usage: { mode: 'best_effort', reason: 'short_timed_transcript_fallback' },
     };
   }
+}
+
+/**
+ * Bypass editorial model selection only for a short, continuous, speech-dense
+ * source. This is a technical heuristic, not an assertion of semantic quality.
+ * Preserve the actual spoken interval rather than inventing a highlight.
+ */
+export function deterministicShortClip(transcript: Transcript): ClipBrainResult | undefined {
+  if (!Number.isFinite(transcript.duration) || transcript.duration < 8 || transcript.duration > 30) return;
+  const words = transcript.words.filter(w => w.word.trim() && Number.isFinite(w.start) &&
+    Number.isFinite(w.end) && w.start >= 0 && w.end > w.start && w.end <= transcript.duration)
+    .sort((a, b) => a.start - b.start);
+  if (words.length < Math.max(8, transcript.duration * 1.1)) return;
+  const first = words[0], last = words.at(-1)!;
+  if (last.end - first.start < transcript.duration * .55) return;
+  let spoken = 0, previousEnd = first.start;
+  for (const w of words) {
+    if (w.start - previousEnd > 1.8) return;
+    spoken += Math.max(0, w.end - Math.max(w.start, previousEnd));
+    previousEnd = Math.max(previousEnd, w.end);
+  }
+  if (spoken < transcript.duration * .3) return;
+  if (transcript.segments.length > 1 && !/[.!?…]$/.test(transcript.text.trim())) return;
+  const candidate = shortTranscriptFallback(transcript);
+  if (!candidate?.clips.length) return;
+  return {
+    clips: candidate.clips.map(clip => ({ ...clip,
+      reason: 'Edición directa de fragmento corto con habla continua; sin puntuación editorial de IA.' })),
+    usage: { mode: 'deterministic_short', reason: 'continuous_timed_speech', editorialAiCalls: 0 },
+  };
 }
 
 /**
@@ -95,8 +141,22 @@ export async function selectWithEditorialRecovery(
     const skipped = { clips: [], usage: { skipped: 'below_ai_selection_minimum' } };
     return { selected: skipped, reviewed: localFallback ?? skipped };
   }
-  const selected = await brain.select(transcript, visualContext);
-  const reviewed = await brain.review(transcript, selected.clips);
+  const direct = deterministicShortClip(transcript);
+  if (direct) return { selected: { clips: [], usage: { skipped: 'deterministic_short' } }, reviewed: direct };
+  let selected: ClipBrainResult;
+  try {
+    selected = await brain.select(transcript, visualContext);
+  } catch (error) {
+    if (!localFallback) throw error;
+    return { selected: { clips: [], usage: { unavailable: true } }, reviewed: localFallback };
+  }
+  let reviewed: ClipBrainResult;
+  try {
+    reviewed = selected.clips.length ? await brain.review(transcript, selected.clips) : { clips: [] };
+  } catch (error) {
+    if (!localFallback) throw error;
+    return { selected, reviewed: localFallback };
+  }
   if (reviewed.clips.length) return { selected, reviewed };
 
   const rescue = bestEffortClip(transcript, selected.clips) ?? localFallback;
