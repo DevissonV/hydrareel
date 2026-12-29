@@ -12,7 +12,7 @@ export const clipCandidateSchema = z.object({
   hook: boundedText(180),
   reason: boundedText(300),
   socialCaption: boundedText(600),
-  hashtags: z.array(boundedText(40)).min(1).max(5),
+  hashtags: z.array(boundedText(40)).max(5),
   emphasisTerms: z.array(boundedText(40)).max(6),
   score: z.number().min(0).max(100),
 });
@@ -20,32 +20,20 @@ export const clipCandidateSchema = z.object({
 export const clipSelectionSchema = z.object({ clips: z.array(clipCandidateSchema) });
 export type ClipCandidate = z.infer<typeof clipCandidateSchema>;
 
+const genericTags = new Set(['viral', 'fyp', 'foryou', 'parati', 'reels', 'shorts', 'contenido', 'video', 'tiktok', 'trending']);
 function cleanHashtag(value: string): string {
-  const cleaned = value.trim().replace(/\s+/g, '').replace(/^#+/, '');
-  return cleaned ? `#${cleaned.slice(0, 39)}` : '';
+  const cleaned = value.trim().replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '');
+  return cleaned && !genericTags.has(cleaned.toLowerCase()) ? `#${cleaned.slice(0, 39)}` : '';
 }
 
+/** Keep relevant supplied tags, never pad the list with fake trends. */
 export function normalizeHashtags(values: string[]): string[] {
-  const required = ['#viral', '#fyp'];
   const seen = new Set<string>();
-  const result: string[] = [];
-
-  const push = (value: string) => {
-    const tag = cleanHashtag(value);
-    const key = tag.toLowerCase();
-    if (!tag || seen.has(key)) return;
-    seen.add(key);
-    result.push(tag);
-  };
-
-  for (const tag of required) push(tag);
-  for (const tag of values) push(tag);
-  for (const fallback of ['#reels', '#shorts', '#contenido']) {
-    if (result.length >= 5) break;
-    push(fallback);
-  }
-
-  return result.slice(0, 5);
+  return values.map(cleanHashtag).filter(tag => {
+    if (!tag || seen.has(tag.toLowerCase())) return false;
+    seen.add(tag.toLowerCase());
+    return true;
+  }).slice(0, 5);
 }
 
 export interface ClipPolicy {

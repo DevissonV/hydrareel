@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { ClipBrainPort, ClipBrainResult } from '../../clip-brain/application/clip-brain.port';
 import { ClipCandidate, clipSelectionSchema, validateAndNormalizeCandidates } from '../../clip-brain/domain/clip-candidate';
+import { fallbackPackaging, validatePackaging } from '../../clip-brain/domain/social-packaging';
 import { Transcript } from '../../transcription/domain/transcript';
+
+export interface ShortPackagingCache { version: 1; transcriptHash: string; clip: ClipCandidate; }
 
 export interface EditorialSelectionResult {
   selected: ClipBrainResult;
@@ -41,9 +44,9 @@ export function shortTranscriptFallback(transcript: Transcript): ClipBrainResult
     if (end - start < 2) continue;
     const phrase = included.slice(0, 6).map(w => w.word.trim()).join(' ').slice(0, 100);
     return {
-      clips: [{ startSeconds: start, endSeconds: end, title: phrase, hook: phrase,
+      clips: [fallbackPackaging(transcript, { startSeconds: start, endSeconds: end, title: phrase, hook: phrase,
         reason: 'Recuperación técnica de fragmento hablado; sin aprobación editorial.',
-        socialCaption: phrase, score: 0, emphasisTerms: [], hashtags: ['#video', '#shorts'] }],
+        socialCaption: phrase, score: 0, emphasisTerms: [], hashtags: [] })],
       usage: { mode: 'best_effort', reason: 'short_timed_transcript_fallback' },
     };
   }
@@ -132,17 +135,35 @@ export function bestEffortClip(transcript: Transcript, candidates: ClipCandidate
  * candidate. Zero clips is reserved for truly unusable material.
  */
 export async function selectWithEditorialRecovery(
-  brain: Pick<ClipBrainPort, 'select' | 'selectMore' | 'review'>,
+  brain: Pick<ClipBrainPort, 'select' | 'selectMore' | 'review' | 'packageShort'>,
   transcript: Transcript,
   visualContext?: string,
+  shortPackagingCache?: ShortPackagingCache,
 ): Promise<EditorialSelectionResult> {
   const localFallback = shortTranscriptFallback(transcript);
+  const packageDirect = async (direct: ClipBrainResult): Promise<ClipBrainResult> => {
+    if (!brain.packageShort || !direct.clips.length) return direct;
+    const clip=direct.clips[0];
+    if (shortPackagingCache?.version===1 && shortPackagingCache.transcriptHash===approvalTranscriptHash(transcript) &&
+      shortPackagingCache.clip?.startSeconds===clip.startSeconds && shortPackagingCache.clip?.endSeconds===clip.endSeconds) {
+      const cached=validatePackaging(shortPackagingCache.clip,transcript,clip);
+      if(cached) return {clips:[cached],usage:{...direct.usage as object,packaging:{mode:'semantic_packaging_cached'},editorialAiCalls:0}};
+    }
+    // A single small contextual request for social copy; selection is still deterministic.
+    if (transcript.words.filter(w=>w.start>=clip.startSeconds && w.end<=clip.endSeconds).length < 5) return direct;
+    try {
+      const packaged=await brain.packageShort(transcript,clip);
+      return {clips:[packaged.clip],usage:{...direct.usage as object,packaging:packaged.usage,editorialAiCalls:1}};
+    } catch {
+      return {...direct,usage:{...direct.usage as object,packaging:'unavailable',editorialAiCalls:1}};
+    }
+  };
   if (transcript.duration < 8) {
     const skipped = { clips: [], usage: { skipped: 'below_ai_selection_minimum' } };
-    return { selected: skipped, reviewed: localFallback ?? skipped };
+    return { selected: skipped, reviewed: localFallback ? await packageDirect(localFallback) : skipped };
   }
   const direct = deterministicShortClip(transcript);
-  if (direct) return { selected: { clips: [], usage: { skipped: 'deterministic_short' } }, reviewed: direct };
+  if (direct) return { selected: { clips: [], usage: { skipped: 'deterministic_short' } }, reviewed: await packageDirect(direct) };
   let selected: ClipBrainResult;
   try {
     selected = await brain.select(transcript, visualContext);

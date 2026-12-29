@@ -60,21 +60,21 @@ const PLATFORM_LAYOUTS: Record<PlatformTarget, Omit<CompositionPlan, 'version' |
     safeZone: { top: 240, right: 220, bottom: 430, left: 72 },
     subjectCorridor: { left: 250, right: 830, top: 430, bottom: 1160 },
     hook: { x: 430, y: 330, maxWidth: 700, maxWords: 10, maxChars: 68, durationSeconds: 2.2 },
-    caption: { x: 430, dialogueY: 1300, emphasisY: 1235, punchlineY: 1185, reactionY: 1210, maxWidth: 700 },
+    caption: { x: 430, dialogueY: 1300, emphasisY: 1300, punchlineY: 1300, reactionY: 1300, maxWidth: 700 },
   },
   reels: {
     platform: 'reels',
     safeZone: { top: 210, right: 165, bottom: 410, left: 68 },
     subjectCorridor: { left: 245, right: 835, top: 400, bottom: 1170 },
     hook: { x: 455, y: 305, maxWidth: 740, maxWords: 10, maxChars: 70, durationSeconds: 2.2 },
-    caption: { x: 455, dialogueY: 1315, emphasisY: 1245, punchlineY: 1195, reactionY: 1220, maxWidth: 740 },
+    caption: { x: 455, dialogueY: 1315, emphasisY: 1315, punchlineY: 1315, reactionY: 1315, maxWidth: 740 },
   },
   shorts: {
     platform: 'shorts',
     safeZone: { top: 185, right: 180, bottom: 330, left: 68 },
     subjectCorridor: { left: 245, right: 835, top: 385, bottom: 1210 },
     hook: { x: 450, y: 285, maxWidth: 730, maxWords: 10, maxChars: 70, durationSeconds: 2.25 },
-    caption: { x: 450, dialogueY: 1380, emphasisY: 1305, punchlineY: 1225, reactionY: 1280, maxWidth: 730 },
+    caption: { x: 450, dialogueY: 1380, emphasisY: 1380, punchlineY: 1380, reactionY: 1380, maxWidth: 730 },
   },
 };
 
@@ -152,7 +152,7 @@ export function buildCompositionPlan(
   const plan: CompositionPlan = {
     version: 'adaptive-editorial-v1',
     ...layout,
-    captionPolicy: decideCaptionPolicy(transcript, clip),
+    captionPolicy: wordsInside(transcript, clip).length ? 'FULL' : decideCaptionPolicy(transcript, clip),
     identity: selectVisualIdentity(clip),
   };
   assertCompositionSafe(plan);

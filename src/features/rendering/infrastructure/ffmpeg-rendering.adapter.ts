@@ -17,7 +17,6 @@ import {
   EditorialRole,
   editorialRoleForCue,
   PlatformTarget,
-  shouldRenderCue,
 } from '../domain/composition';
 
 function run(command: string, args: string[], signal?: AbortSignal): Promise<void> {
@@ -122,9 +121,10 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
     const duration = projected.at(-1)!.end - projected[0].start;
     const shouldBreak =
       current.length >= 5 ||
-      text.length > 36 ||
-      duration > 2.35 ||
-      (gap > 0.38 && current.length >= 2);
+      text.length > 30 ||
+      duration > 2.05 ||
+      (previous && /[.!?…]$/.test(previous.word.trim())) ||
+      (gap > 0.33 && current.length >= 2);
 
     if (shouldBreak) flush();
     current.push(word);
@@ -164,8 +164,10 @@ export function buildMagicEditPlan(
     const gap = current.start - previous.end;
     if (gap < 0.9) continue;
 
-    const cutStart = Math.max(clip.startSeconds, previous.end + 0.1);
-    const cutEnd = Math.min(clip.endSeconds, current.start - 0.12);
+    // Preserve a short delivery beat at the end of a sentence or before a payoff.
+    const sentenceBeat = /[.!?…]$/.test(previous.word.trim());
+    const cutStart = Math.max(clip.startSeconds, previous.end + (sentenceBeat ? 0.30 : 0.10));
+    const cutEnd = Math.min(clip.endSeconds, current.start - (sentenceBeat ? 0.18 : 0.12));
     if (cutEnd - cutStart >= 0.42) cutRanges.push({ start: cutStart, end: cutEnd });
   }
 
@@ -208,7 +210,7 @@ export function buildMagicEditPlan(
   for (const word of inside) {
     if (!emphasized.has(normalizeWord(word.word)) || punchIns.length >= 3) continue;
     const start = Math.max(0, mapSourceToOutput(word.start, timingPlan) - 0.18);
-    const end = Math.min(outputCursor, Math.max(start + 0.75, mapSourceToOutput(word.end, timingPlan) + 0.25));
+    const end = Math.min(outputCursor, Math.max(start + 1.0, mapSourceToOutput(word.end, timingPlan) + 0.35));
     if (end - start < 0.65 || punchIns.some(p => start < p.end + 1.5)) continue;
     punchIns.push({ start, end });
   }
@@ -231,16 +233,16 @@ function escapeSubtitlePath(path: string): string {
 }
 
 function captionPalette(style: CaptionStyle) {
-  if (style === 'clean') return { fontSize: 55, accent: '&H00C6E9FF', outline: 5, shadow: 1, back: '&H850F1015', hook: '&H00E4F1FF' };
-  if (style === 'neon') return { fontSize: 60, accent: '&H00B7F35A', outline: 6, shadow: 2, back: '&H70102008', hook: '&H00B7F35A' };
-  return { fontSize: 58, accent: '&H0079D4FF', outline: 6, shadow: 1, back: '&H801B1124', hook: '&H0099DBFF' };
+  if (style === 'clean') return { fontSize: 64, accent: '&H00C6E9FF', outline: 5, shadow: 1, back: '&H850F1015', hook: '&H00E4F1FF' };
+  if (style === 'neon') return { fontSize: 70, accent: '&H00B7F35A', outline: 6, shadow: 2, back: '&H70102008', hook: '&H00B7F35A' };
+  return { fontSize: 68, accent: '&H0079D4FF', outline: 6, shadow: 1, back: '&H801B1124', hook: '&H0099DBFF' };
 }
 
 function fitCaptionFont(cue: CaptionCue, style: CaptionStyle, role: EditorialRole, maxWidth: number): number {
   const longest = Math.max(...cue.text.split('\\N').map(line => [...line].length));
   // Conservative advance (one em per glyph); leave a margin for outline and pulse.
-  const maxFont = Math.floor((maxWidth - 36) / Math.max(1, longest));
-  return Math.max(12, Math.min(maxFont, captionPalette(style).fontSize + (role === 'DIALOGUE' ? 0 : 4)));
+  const maxFont = Math.floor((maxWidth - 48) / Math.max(1, longest));
+  return Math.max(12, Math.min(maxFont, captionPalette(style).fontSize + (role === 'PUNCHLINE' ? 12 : role === 'DIALOGUE' ? 0 : 6)));
 }
 
 function semanticPhrase(cue: CaptionCue, terms: string[], style: CaptionStyle, activeIndex?: number): string {
@@ -392,7 +394,7 @@ export function buildRenderArgs(
 
   if (zoom) {
     // fps normalization prevents zoompan from altering timing of VFR/24fps clips.
-    filters.push(`[framed]fps=30,zoompan=z='1+0.045*(${zoom})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30[motion]`);
+    filters.push(`[framed]fps=30,zoompan=z='1+0.065*(${zoom})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30[motion]`);
   }
   filters.push(`[${zoom ? 'motion' : 'framed'}]eq=contrast=1.035:saturation=1.045:brightness=0.004,unsharp=5:5:0.22:5:5:0[look]`);
 
@@ -473,8 +475,7 @@ export class FfmpegRenderingAdapter implements RenderingPort {
         cue,
         index,
         role: editorialRoleForCue(cue.words, cue.start, cue.end, clip),
-      }))
-      .filter(({ index, role }) => shouldRenderCue(composition.captionPolicy, role, index));
+      })); // Never drop actual spoken phrases to make an edit look dynamic.
 
     const header = `[Script Info]
 ScriptType: v4.00+
@@ -510,7 +511,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     }
 
     let renderedCueCount = 0;
-    const renderCues = cues.length || hookEnd > 0 ? cues : allCues.map((cue, index) => ({ cue, index, role: 'DIALOGUE' as const }));
+    const renderCues = cues;
     for (const item of renderCues) {
       const cue = item.cue;
       const sourceStart = clip.startSeconds + cue.start;
@@ -523,7 +524,9 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
       const ranges = kineticRanges(cue, clip, plan);
       for (const range of ranges) {
         // Stable word highlights avoid flickering or moving the line from word to word.
-        events.push(`Dialogue: 0,${assTime(range.start)},${assTime(range.end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})\\fs${fontSize}\\bord${palette.outline}\\shad${palette.shadow}}${semanticPhrase(cue, plan.emphasisTerms, style, range.activeIndex)}`);
+        const entry = item.role !== 'DIALOGUE' && range === ranges[0] && range.end-range.start >= .12
+          ? '\\fscx91\\fscy91\\t(0,100,\\fscx100\\fscy100)' : '';
+        events.push(`Dialogue: 0,${assTime(range.start)},${assTime(range.end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})\\fs${fontSize}\\bord${palette.outline}\\shad${palette.shadow}${entry}}${semanticPhrase(cue, plan.emphasisTerms, style, range.activeIndex)}`);
       }
       renderedCueCount += 1;
     }

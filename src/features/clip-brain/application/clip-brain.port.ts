@@ -11,6 +11,8 @@ export interface ClipBrainResult {
 }
 
 export interface ClipBrainPort {
+  /** One optional semantic packaging call; must not alter selected bounds. */
+  packageShort?(transcript: Transcript, clip: ClipCandidate): Promise<{ clip: ClipCandidate; usage?: unknown }>;
   select(transcript: Transcript, visualContext?: string): Promise<ClipBrainResult>;
   selectMore(transcript: Transcript, existing: ClipCandidate[], limit?: number): Promise<ClipBrainResult>;
   review(transcript: Transcript, clips: ClipCandidate[]): Promise<ClipBrainResult>;
