@@ -200,7 +200,18 @@ export function buildMagicEditPlan(
   );
 
   const terms = clip.emphasisTerms ?? [];
+  // A sparse, bounded timeline of intent-led accents. Map through the silence
+  // cuts before animating, so no zoom occurs in a removed section.
   const punchIns: Array<{ start: number; end: number }> = [];
+  const emphasized = emphasisTokens(terms);
+  const timingPlan = { segments, outputDuration: outputCursor } as MagicEditPlan;
+  for (const word of inside) {
+    if (!emphasized.has(normalizeWord(word.word)) || punchIns.length >= 3) continue;
+    const start = Math.max(0, mapSourceToOutput(word.start, timingPlan) - 0.18);
+    const end = Math.min(outputCursor, Math.max(start + 0.75, mapSourceToOutput(word.end, timingPlan) + 0.25));
+    if (end - start < 0.65 || punchIns.some(p => start < p.end + 1.5)) continue;
+    punchIns.push({ start, end });
+  }
 
   return {
     segments,
@@ -220,24 +231,45 @@ function escapeSubtitlePath(path: string): string {
 }
 
 function captionPalette(style: CaptionStyle) {
-  if (style === 'clean') {
-    return { fontSize: 58, accent: '&H00FFFFFF', outline: 4, shadow: 0.8 };
-  }
-  if (style === 'neon') {
-    return { fontSize: 62, accent: '&H00FFD85A', outline: 5, shadow: 1.4 };
-  }
-  return { fontSize: 60, accent: '&H00FF77FF', outline: 5, shadow: 1.0 };
+  if (style === 'clean') return { fontSize: 55, accent: '&H00C6E9FF', outline: 5, shadow: 1, back: '&H850F1015', hook: '&H00E4F1FF' };
+  if (style === 'neon') return { fontSize: 60, accent: '&H00B7F35A', outline: 6, shadow: 2, back: '&H70102008', hook: '&H00B7F35A' };
+  return { fontSize: 58, accent: '&H0079D4FF', outline: 6, shadow: 1, back: '&H801B1124', hook: '&H0099DBFF' };
 }
 
-function semanticPhrase(cue: CaptionCue, terms: string[], style: CaptionStyle): string {
+function fitCaptionFont(cue: CaptionCue, style: CaptionStyle, role: EditorialRole, maxWidth: number): number {
+  const longest = Math.max(...cue.text.split('\\N').map(line => [...line].length));
+  // Conservative advance (one em per glyph); leave a margin for outline and pulse.
+  const maxFont = Math.floor((maxWidth - 36) / Math.max(1, longest));
+  return Math.max(12, Math.min(maxFont, captionPalette(style).fontSize + (role === 'DIALOGUE' ? 0 : 4)));
+}
+
+function semanticPhrase(cue: CaptionCue, terms: string[], style: CaptionStyle, activeIndex?: number): string {
   const palette = captionPalette(style);
   const tokens = emphasisTokens(terms);
-
-  return wrapTokens(cue.words.map((word) => {
+  return wrapTokens(cue.words.map((word, i) => {
     const safe = escapeAss(word.word);
+    if (i === activeIndex) return `{\\c${palette.accent}\\b1}${safe}{\\c&H00FFFFFF\\b1}`;
     if (!tokens.has(normalizeWord(word.word))) return safe;
     return `{\\c${palette.accent}\\b1}${safe}{\\c&H00FFFFFF\\b1}`;
   }));
+}
+
+/** Word-level highlight events use the original timing, not invented durations. */
+export function kineticRanges(cue: CaptionCue, clip: ClipCandidate, plan: MagicEditPlan): Array<{ start: number; end: number; activeIndex?: number }> {
+  const cueStart = mapSourceToOutput(clip.startSeconds + cue.start, plan);
+  const cueEnd = mapSourceToOutput(clip.startSeconds + cue.end, plan);
+  const result: Array<{ start: number; end: number; activeIndex?: number }> = [];
+  let cursor = cueStart;
+  for (const [activeIndex, word] of cue.words.entries()) {
+    const start = Math.max(cursor, cueStart, mapSourceToOutput(word.start, plan));
+    const end = Math.min(cueEnd, mapSourceToOutput(word.end, plan));
+    if (end <= start + 0.03) continue;
+    if (start > cursor + 0.03) result.push({ start: cursor, end: start });
+    result.push({ start, end, activeIndex });
+    cursor = end;
+  }
+  if (cueEnd > cursor + 0.03) result.push({ start: cursor, end: cueEnd });
+  return result;
 }
 
 function hookPresentation(
@@ -289,13 +321,6 @@ function roleY(composition: CompositionPlan, role: EditorialRole): number {
   if (role === 'PUNCHLINE') return composition.caption.punchlineY;
   if (role === 'REACTION') return composition.caption.reactionY;
   return composition.caption.dialogueY;
-}
-
-function roleMotion(role: EditorialRole): string {
-  if (role === 'PUNCHLINE') return '{\\fad(35,90)\\fscx116\\fscy116\\t(0,150,\\fscx100\\fscy100)}';
-  if (role === 'EMPHASIS') return '{\\fad(45,70)\\fscx108\\fscy108\\t(0,130,\\fscx100\\fscy100)}';
-  if (role === 'REACTION') return '{\\fad(40,80)\\fscx110\\fscy110\\t(0,140,\\fscx100\\fscy100)}';
-  return '{\\fad(45,65)}';
 }
 
 function punchExpression(plan: MagicEditPlan): string | undefined {
@@ -354,6 +379,7 @@ export function buildRenderArgs(
 
   const aspect = options.sourceHeight > 0 ? options.sourceWidth / options.sourceHeight : 9 / 16;
   const subjectSafe = aspect > 0.82;
+  const zoom = !subjectSafe && options.premiumMotion !== false ? punchExpression(plan) : undefined;
 
   if (subjectSafe) {
     filters.push('[basev]split=2[bg][fg]');
@@ -364,7 +390,11 @@ export function buildRenderArgs(
     filters.push('[basev]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[framed]');
   }
 
-  filters.push('[framed]eq=contrast=1.035:saturation=1.045:brightness=0.004,unsharp=5:5:0.22:5:5:0[look]');
+  if (zoom) {
+    // fps normalization prevents zoompan from altering timing of VFR/24fps clips.
+    filters.push(`[framed]fps=30,zoompan=z='1+0.045*(${zoom})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30[motion]`);
+  }
+  filters.push(`[${zoom ? 'motion' : 'framed'}]eq=contrast=1.035:saturation=1.045:brightness=0.004,unsharp=5:5:0.22:5:5:0[look]`);
 
   filters.push(`[look]subtitles='${escapeSubtitlePath(subtitlesPath)}'[v]`);
   filters.push('[basea]aresample=async=1:first_pts=0,highpass=f=70,acompressor=threshold=0.10:ratio=2.4:attack=20:release=250:makeup=1.35,loudnorm=I=-16:TP=-1.5:LRA=11[a]');
@@ -377,7 +407,7 @@ export function buildRenderArgs(
     '-filter_complex', filters.join(';'),
     '-map', '[v]',
     '-map', '[a]',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
+    '-c:v', 'libx264', '-threads:v', '1', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '128k',
     '-movflags', '+faststart',
     destination,
@@ -428,21 +458,23 @@ export class FfmpegRenderingAdapter implements RenderingPort {
       options.platform ?? 'tiktok',
     );
     const style = options.captionStyle ?? composition.identity;
+    const palette = captionPalette(style);
     const allCues = buildCaptionCues(transcript.words, clip);
     let hookEnd = options.hook?.trim()
       ? Math.min(composition.hook.durationSeconds, plan.outputDuration)
       : 0;
-    if (allCues.length && !allCues.some(cue => cue.start >= hookEnd + 0.12)) hookEnd = 0;
+    const hookTokens = (options.hook ?? '').split(/\s+/).map(normalizeWord).filter(Boolean);
+    const opening = allCues.flatMap(cue => cue.words).map(word => normalizeWord(word.word)).filter(Boolean);
+    const repeatedOpening = hookTokens.length >= 2 && hookTokens.every((token, i) => opening[i] === token);
+    // Avoid duplicating the same spoken sentence in both the top hook and caption.
+    if ((plan.outputDuration < 4 && allCues.length) || repeatedOpening) hookEnd = 0;
     const cues = allCues
       .map((cue, index) => ({
         cue,
         index,
         role: editorialRoleForCue(cue.words, cue.start, cue.end, clip),
       }))
-      .filter(({ cue, index, role }) =>
-        shouldRenderCue(composition.captionPolicy, role, index) &&
-        (hookEnd === 0 || cue.start >= hookEnd + 0.12),
-      );
+      .filter(({ index, role }) => shouldRenderCue(composition.captionPolicy, role, index));
 
     const header = `[Script Info]
 ScriptType: v4.00+
@@ -453,11 +485,11 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: HydraDialogue,DejaVu Sans,56,&H00FFFFFF,&H00FFFFFF,&H00000000,&H20000000,-1,0,0,0,100,100,0,0,1,4,0.6,2,72,220,420,1
+Style: HydraDialogue,DejaVu Sans,${palette.fontSize},&H00FFFFFF,&H00FFFFFF,&H00000000,${palette.back},-1,0,0,0,100,100,0,0,1,${palette.outline},${palette.shadow},2,72,220,420,1
 Style: HydraEmphasis,DejaVu Sans,64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H22000000,-1,0,0,0,100,100,0,0,1,5,0.8,2,72,220,420,1
 Style: HydraPunchline,DejaVu Sans,72,&H00FFFFFF,&H00FFFFFF,&H00000000,&H26000000,-1,0,0,0,100,100,0,0,1,6,1.0,2,72,220,420,1
 Style: HydraReaction,DejaVu Sans,66,&H00FFFFFF,&H00FFFFFF,&H00000000,&H22000000,-1,0,0,0,100,100,0,0,1,5,0.8,2,72,220,420,1
-Style: HydraHook,DejaVu Sans,48,&H00FFFFFF,&H00FFFFFF,&H00110B1D,&H620B0817,-1,0,0,0,100,100,0,0,3,3,0,8,72,220,240,1
+Style: HydraHook,DejaVu Sans,48,${palette.hook},&H00FFFFFF,&H00110B1D,${palette.back},-1,0,0,0,100,100,0,0,3,7,0,8,72,220,240,1
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -470,8 +502,10 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         composition.hook.maxWords,
         composition.hook.maxChars,
       );
+      const hookMax = Math.max(...hook.text.split('\\N').map(line => [...line].length));
+      const hookSize = Math.max(12, Math.min(hook.fontSize, Math.floor((composition.hook.maxWidth - 28) / Math.max(1, hookMax))));
       events.push(
-        `Dialogue: 1,0:00:00.00,${assTime(hookEnd)},HydraHook,,0,0,0,,{\\an8\\pos(${composition.hook.x},${composition.hook.y})\\fs${hook.fontSize}\\fad(100,160)}${hook.text}`,
+        `Dialogue: 1,0:00:00.00,${assTime(hookEnd)},HydraHook,,0,0,0,,{\\an8\\pos(${composition.hook.x},${composition.hook.y})\\fs${hookSize}\\fad(100,160)}${hook.text}`,
       );
     }
 
@@ -485,9 +519,12 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
       const end = mapSourceToOutput(sourceEnd, plan);
       if (end <= start + 0.04) continue;
       const y = roleY(composition, item.role);
-      events.push(
-        `Dialogue: 0,${assTime(start)},${assTime(end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})}${roleMotion(item.role)}${semanticPhrase(cue, plan.emphasisTerms, style)}`,
-      );
+      const fontSize = fitCaptionFont(cue, style, item.role, composition.caption.maxWidth);
+      const ranges = kineticRanges(cue, clip, plan);
+      for (const range of ranges) {
+        // Stable word highlights avoid flickering or moving the line from word to word.
+        events.push(`Dialogue: 0,${assTime(range.start)},${assTime(range.end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})\\fs${fontSize}\\bord${palette.outline}\\shad${palette.shadow}}${semanticPhrase(cue, plan.emphasisTerms, style, range.activeIndex)}`);
+      }
       renderedCueCount += 1;
     }
 
@@ -503,7 +540,19 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     clip: ClipCandidate,
     options: RenderOptions,
   ): Promise<void> {
-    await run('ffmpeg', buildRenderArgs(source, destination, subtitlesPath, clip, options), options.signal);
-    await verifyRenderedMp4(destination, options.plan?.outputDuration ?? clip.endSeconds - clip.startSeconds, options.signal);
+    const expected = options.plan?.outputDuration ?? clip.endSeconds - clip.startSeconds;
+    const canAnimate = options.premiumMotion !== false && !!options.plan?.punchIns.length &&
+      options.sourceHeight > 0 && options.sourceWidth / options.sourceHeight <= 0.82;
+    if (!canAnimate && options.plan) options.plan.punchIns = [];
+    try {
+      await run('ffmpeg', buildRenderArgs(source, destination, subtitlesPath, clip, options), options.signal);
+      await verifyRenderedMp4(destination, expected, options.signal);
+    } catch (error) {
+      if (!canAnimate || options.signal?.aborted) throw error;
+      // Preserve the proven static FFmpeg path if optional motion fails.
+      if (options.plan) options.plan.punchIns = [];
+      await run('ffmpeg', buildRenderArgs(source, destination, subtitlesPath, clip, { ...options, premiumMotion: false }), options.signal);
+      await verifyRenderedMp4(destination, expected, options.signal);
+    }
   }
 }

@@ -264,6 +264,7 @@ export class ProcessJobUseCase implements OnModuleInit {
         recoveryAttempted: Boolean(recovery),
         recoveredClips: recovery?.reviewed.clips.length ?? 0,
         model: this.config.openaiClipModel,
+        selectionMode: (reviewed.usage as any)?.mode ?? 'editorial_ai',
       });
       this.ensureNotCancelled(job);
       if (!reviewed.clips.length) {

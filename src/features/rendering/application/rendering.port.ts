@@ -36,6 +36,7 @@ export interface MagicEditPlan {
 
 export interface RenderOptions {
   signal?: AbortSignal;
+  premiumMotion?: boolean;
   sourceWidth: number;
   sourceHeight: number;
   hook?: string;
