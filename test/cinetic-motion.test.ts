@@ -18,6 +18,25 @@ describe('Cinetic-inspired phrase continuity',()=>{
    expect(cues.flatMap(c=>c.words.map(w=>w.word))).toEqual(words);
    expect(cues.every((c,i)=>i===cues.length-1 || c.end<=cues[i+1].start)).toBe(true);
  });
+ it('preserves zero-width and coincident spoken tokens without inventing active duration',()=>{
+   const timing=[
+      {word:'Hola.',start:0,end:.4},{word:'Mundo',start:0,end:.7},
+      {word:'bonito',start:.75,end:1.2},{word:'ahí',start:1.3,end:1.3},
+      {word:'está',start:1.45,end:1.75},{word:'fin.',start:1.8,end:1.8}
+   ];
+   const cues=buildCaptionCues(timing,{...clip,endSeconds:2});
+   expect(cues.flatMap(c=>c.words.map(w=>w.word))).toEqual(timing.map(w=>w.word));
+   expect(cues.every(c=>c.end>c.start)).toBe(true);
+   expect(cues[0].end).toBeGreaterThanOrEqual(.7);
+   const plan=buildMagicEditPlan({...transcript,words:timing}, {...clip,endSeconds:2});
+   expect(cues.flatMap(c=>kineticRanges(c,{...clip,endSeconds:2},plan).map(r=>r.activeIndex===undefined?undefined:c.words[r.activeIndex].word)).filter(Boolean)).not.toContain('ahí');
+ });
+ it('does not trim overlapping timed speech even if the preceding short token appears to leave a gap',()=>{
+   const timing=[{word:'Hola',start:0,end:3},{word:'Mundo',start:0,end:.2},{word:'bonito',start:2,end:2.5}];
+   const plan=buildMagicEditPlan({...transcript,words:timing},{...clip,endSeconds:4});
+   expect(plan.silenceCuts).toBe(0);
+   expect(plan.outputDuration).toBe(4);
+ });
  it('eases picture motion on true speech and keeps seam audio fades inside actual removed silence',()=>{
    const plan=buildMagicEditPlan(transcript,clip);
    const args=buildRenderArgs('src','out','caption',clip,{sourceWidth:480,sourceHeight:854,plan}).join(' ');

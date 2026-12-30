@@ -101,7 +101,7 @@ export interface CaptionCue {
 }
 
 export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): CaptionCue[] {
-  const inside = words.filter((word) => word.word.trim() && Number.isFinite(word.start) && Number.isFinite(word.end) && word.end>word.start && word.end > clip.startSeconds && word.start < clip.endSeconds).sort((a,b)=>a.start-b.start);
+  const inside = words.filter((word) => word.word.trim() && Number.isFinite(word.start) && Number.isFinite(word.end) && word.end>=word.start && (word.end>clip.startSeconds || word.start===clip.startSeconds) && word.start < clip.endSeconds).sort((a,b)=>a.start-b.start);
   const cues: CaptionCue[] = [];
   let current: TranscriptWord[] = [];
 
@@ -109,7 +109,7 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
     if (!current.length) return;
     cues.push({
       start: Math.max(0, current[0].start - clip.startSeconds),
-      end: Math.min(clip.endSeconds - clip.startSeconds, current.at(-1)!.end - clip.startSeconds),
+      end: Math.min(clip.endSeconds - clip.startSeconds, Math.max(...current.map(word=>word.end)) - clip.startSeconds),
       words: current,
       text: wrapWords(current.map((word) => word.word)),
     });
@@ -118,7 +118,8 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
 
   for (const word of inside) {
     const previous = current.at(-1);
-    const gap = previous ? word.start - previous.end : 0;
+    const latestEnd=current.length?Math.max(...current.map(item=>item.end)):word.start;
+    const gap = word.start-latestEnd;
     const projected = [...current, word];
     const text = projected.map((item) => item.word).join(' ');
     const duration = projected.at(-1)!.end - projected[0].start;
@@ -129,7 +130,9 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
       (previous && /[.!?…]$/.test(previous.word.trim())) ||
       (gap > 0.33 && current.length >= 2);
 
-    if (shouldBreak) {
+    // Coincident/overlapping Whisper word times are legal. Keep those
+    // spoken tokens together rather than creating a zero-length subtitle.
+    if (shouldBreak && gap>=0 && (!previous || word.start>previous.start)) {
       // Avoid stranded articles/prepositions when a hard length limit splits a phrase.
       // Do not pull a connector across a sizeable pause or sentence boundary.
       if(current.length>=3 && previous && gap<=.33 && connector(previous.word) &&
@@ -142,9 +145,26 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
     current.push(word);
   }
   flush();
-  return cues.filter((cue)=>cue.end>cue.start).map((cue,index,all)=>{
+  // An isolated instantaneous word has no interval to animate; merge its
+  // text into the closest actual timed speech instead of dropping it.
+  const joined:CaptionCue[]=[];
+  let pending:TranscriptWord[]=[];
+  for(const cue of cues){
+    if(cue.end<=cue.start){
+      pending.push(...cue.words);
+      continue;
+    }
+    const group=[...pending,...cue.words];pending=[];
+    joined.push({...cue,words:group,text:wrapWords(group.map(w=>w.word))});
+  }
+  if(pending.length && joined.length){
+    const last=joined.at(-1)!;
+    last.words.push(...pending);last.text=wrapWords(last.words.map(w=>w.word));
+  }
+  return joined.map((cue,index,all)=>{
     const next=all[index+1]?.start ?? clip.endSeconds-clip.startSeconds;
-    return {...cue,end:Math.max(cue.start,Math.min(next,cue.end+(/[.!?…]$/.test(cue.words.at(-1)!.word) ? .15 : .12)))};
+    const hold=/[.!?…]$/.test(cue.words.at(-1)!.word) ? .15 : .12;
+    return {...cue,end:Math.max(cue.end,Math.min(next,cue.end+hold))};
   });
 }
 
@@ -168,16 +188,18 @@ export function buildMagicEditPlan(
   clip: ClipCandidate,
   platform: PlatformTarget = 'tiktok',
 ): MagicEditPlan {
-  const inside = transcript.words.filter(
-    (word) => word.end > clip.startSeconds && word.start < clip.endSeconds,
-  );
+  const inside = transcript.words.filter(word=>word.word.trim()&&Number.isFinite(word.start)&&Number.isFinite(word.end)&&
+    word.end>=word.start&&word.end>clip.startSeconds&&word.start<clip.endSeconds).sort((a,b)=>a.start-b.start);
 
   const cutRanges: Array<{ start: number; end: number }> = [];
-  for (let i = 1; i < inside.length && cutRanges.length < 8; i += 1) {
-    const previous = inside[i - 1];
-    const current = inside[i];
-    const gap = current.start - previous.end;
-    if (gap < 0.9) continue;
+  let frontier=inside[0];
+  for (let i=1;i<inside.length && cutRanges.length<8;i+=1){
+    const previous=frontier;
+    const current=inside[i];
+    const gap=current.start-previous.end;
+    if(current.end>frontier.end) frontier=current;
+    if(gap<.9) continue; // Never cut inside any overlapping spoken interval.
+
 
     // Preserve a short delivery beat at the end of a sentence or before a payoff.
     const sentenceBeat = /[.!?…]$/.test(previous.word.trim());
@@ -295,7 +317,10 @@ export function kineticRanges(cue: CaptionCue, clip: ClipCandidate, plan: MagicE
   for (const [activeIndex, word] of cue.words.entries()) {
     const start=Math.max(cursor,cueStart,mapSourceToOutput(word.start,plan));
     const end=Math.min(cueEnd,mapSourceToOutput(word.end,plan));
-    if(end<=start+.03) {spokenThrough=activeIndex;continue;}
+    if(end<=start+.03) {
+      if(start>cursor+.03) result.push({start:cursor,end:start,spokenThrough});
+      cursor=start;spokenThrough=activeIndex;continue;
+    }
     if(start>cursor+.03) result.push({start:cursor,end:start,spokenThrough});
     result.push({start,end,activeIndex,spokenThrough:activeIndex});
     cursor=end;spokenThrough=activeIndex;
