@@ -30,6 +30,12 @@ describe('Cinetic-inspired phrase continuity',()=>{
    expect(cues[0].end).toBeGreaterThanOrEqual(.7);
    const plan=buildMagicEditPlan({...transcript,words:timing}, {...clip,endSeconds:2});
    expect(cues.flatMap(c=>kineticRanges(c,{...clip,endSeconds:2},plan).map(r=>r.activeIndex===undefined?undefined:c.words[r.activeIndex].word)).filter(Boolean)).not.toContain('ahí');
+   const isolated=[{word:'Uno',start:0,end:.3},{word:'dos.',start:.4,end:.7},{word:'final',start:2.5,end:2.5}];
+   const longClip={...clip,endSeconds:4};
+   const isolatedCue=buildCaptionCues(isolated,longClip)[0];
+   const staticPlan=buildMagicEditPlan({...transcript,words:isolated.slice(0,2)},longClip);
+   expect(isolatedCue.words.map(w=>w.word)).toEqual(['Uno','dos.','final']);
+   expect(kineticRanges(isolatedCue,longClip,staticPlan).every(r=>r.end<=isolatedCue.end)).toBe(true);
  });
  it('does not trim overlapping timed speech even if the preceding short token appears to leave a gap',()=>{
    const timing=[{word:'Hola',start:0,end:3},{word:'Mundo',start:0,end:.2},{word:'bonito',start:2,end:2.5}];

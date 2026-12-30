@@ -315,7 +315,7 @@ export function kineticRanges(cue: CaptionCue, clip: ClipCandidate, plan: MagicE
   let cursor=cueStart;
   let spokenThrough=-1;
   for (const [activeIndex, word] of cue.words.entries()) {
-    const start=Math.max(cursor,cueStart,mapSourceToOutput(word.start,plan));
+    const start=Math.min(cueEnd,Math.max(cursor,cueStart,mapSourceToOutput(word.start,plan)));
     const end=Math.min(cueEnd,mapSourceToOutput(word.end,plan));
     if(end<=start+.03) {
       if(start>cursor+.03) result.push({start:cursor,end:start,spokenThrough});
