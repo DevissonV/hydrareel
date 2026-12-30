@@ -58,11 +58,35 @@ describe('engaging grounded social packaging',()=>{
   expect(good.reviewed.clips[0].socialCaption).toBe(packaging.socialCaption);
   expect(mock).toHaveBeenCalledTimes(3);
  });
+ it('allows two specific tags without padding and rejects a lone topical anchor surrounded by random tags',async()=>{
+  const mock=vi.fn().mockResolvedValueOnce(response({...packaging,hashtags:['#cafe','#chocolate']}))
+    .mockResolvedValueOnce(response({...packaging,hashtags:['#cafe','#montañas','#bicicletas']}))
+    .mockResolvedValueOnce(response({...packaging,hashtags:['#cafe','#bicicletas']}));
+  vi.stubGlobal('fetch',mock);
+  const two=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(two.reviewed.clips[0].hashtags).toEqual(['#cafe','#chocolate']);
+  expect(two.reviewed.clips[0].socialCaption).toBe(packaging.socialCaption);
+  const mixed=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(mixed.reviewed.clips[0].hashtags).not.toContain('#bicicletas');
+  expect(mixed.reviewed.clips[0].socialCaption).not.toBe(packaging.socialCaption);
+  const badTwo=await selectWithEditorialRecovery(adapter(),transcript);
+  expect(badTwo.reviewed.clips[0].hashtags).not.toContain('#bicicletas');
+  expect(mock).toHaveBeenCalledTimes(3);
+ });
+ it('repairs legacy cached hashtags without paying again, preserving valid copy',async()=>{
+  const mock=vi.fn();vi.stubGlobal('fetch',mock);
+  const clip={...deterministicShortClip(transcript)!.clips[0],...packaging,hashtags:['#cafe','#montañas','#bicicletas']};
+  const marker={version:1 as const,transcriptHash:approvalTranscriptHash(transcript),clip};
+  const result=await selectWithEditorialRecovery(adapter(),transcript,undefined,marker);
+  expect(mock).not.toHaveBeenCalled();
+  expect(result.reviewed.clips[0].socialCaption).toBe(packaging.socialCaption);
+  expect(result.reviewed.clips[0].hashtags).not.toContain('#bicicletas');
+ });
  it('retains every word, uses punctuation-aware cues and actual timed semantic accents',async()=>{
   const clip={...deterministicShortClip(transcript)!.clips[0],...packaging};
   const cues=buildCaptionCues(transcript.words,clip);
   expect(cues.flatMap(c=>c.words.map(w=>w.word))).toEqual(words);
-  expect(cues.some(c=>c.words.at(-1)?.word==='azúcar.')).toBe(true);
+  expect(cues[0].words.map(w=>w.word).join(' ')).toBe('Pedí un café sin azúcar.');
   const plan=buildMagicEditPlan(transcript,clip);expect(plan.punchIns.length).toBeGreaterThan(0);
   const dir=await mkdtemp(join(tmpdir(),'hydra-social-test-'));
   try{

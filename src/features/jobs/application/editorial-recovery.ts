@@ -146,7 +146,7 @@ export async function selectWithEditorialRecovery(
     const clip=direct.clips[0];
     if (shortPackagingCache?.version===1 && shortPackagingCache.transcriptHash===approvalTranscriptHash(transcript) &&
       shortPackagingCache.clip?.startSeconds===clip.startSeconds && shortPackagingCache.clip?.endSeconds===clip.endSeconds) {
-      const cached=validatePackaging(shortPackagingCache.clip,transcript,clip);
+      const cached=validatePackaging(shortPackagingCache.clip,transcript,clip,true);
       if(cached) return {clips:[cached],usage:{...direct.usage as object,packaging:{mode:'semantic_packaging_cached'},editorialAiCalls:0}};
     }
     // A single small contextual request for social copy; selection is still deterministic.

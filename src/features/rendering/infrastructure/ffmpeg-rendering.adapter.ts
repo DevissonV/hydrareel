@@ -19,14 +19,14 @@ import {
   PlatformTarget,
 } from '../domain/composition';
 
-function run(command: string, args: string[], signal?: AbortSignal): Promise<void> {
+function run(command: string, args: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], signal });
     let stderr = '';
     child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-3500); });
     child.once('error', reject);
     child.once('close', (code, signal) => code === 0
-      ? resolve()
+      ? resolve(stderr)
       : reject(new Error(`${command} failed (${signal ?? `exit ${code}`}): ${stderr.slice(-3500)}`)));
   });
 }
@@ -67,6 +67,9 @@ function emphasisTokens(terms: string[]): Set<string> {
   return tokens;
 }
 
+const connectors=new Set('a al con contra de del desde en entre hacia hasta para por sin sobre tras y e o u que se un una el la los las my a the and or of to in on for with from'.split(' '));
+const connector=(s:string)=>connectors.has(normalizeWord(s.replace(/\{[^}]+\}/g,'')));
+
 function wrapTokens(tokens: string[]): string {
   if (tokens.length < 2) return tokens.join(' ');
   const visible = tokens.join(' ').replace(/\{[^}]+\}/g, '');
@@ -77,7 +80,7 @@ function wrapTokens(tokens: string[]): string {
   for (let i = 1; i < tokens.length; i += 1) {
     const left = tokens.slice(0, i).join(' ').replace(/\{[^}]+\}/g, '').length;
     const right = tokens.slice(i).join(' ').replace(/\{[^}]+\}/g, '').length;
-    const delta = Math.abs(left - right);
+    const delta = Math.abs(left - right) + (connector(tokens[i-1]) ? 8 : 0);
     if (delta < bestDelta) {
       bestDelta = delta;
       bestBreak = i;
@@ -98,7 +101,7 @@ export interface CaptionCue {
 }
 
 export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): CaptionCue[] {
-  const inside = words.filter((word) => word.end > clip.startSeconds && word.start < clip.endSeconds);
+  const inside = words.filter((word) => word.word.trim() && Number.isFinite(word.start) && Number.isFinite(word.end) && word.end>=word.start && (word.end>clip.startSeconds || word.start===clip.startSeconds) && word.start < clip.endSeconds).sort((a,b)=>a.start-b.start);
   const cues: CaptionCue[] = [];
   let current: TranscriptWord[] = [];
 
@@ -106,7 +109,7 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
     if (!current.length) return;
     cues.push({
       start: Math.max(0, current[0].start - clip.startSeconds),
-      end: Math.min(clip.endSeconds - clip.startSeconds, current.at(-1)!.end - clip.startSeconds),
+      end: Math.min(clip.endSeconds - clip.startSeconds, Math.max(...current.map(word=>word.end)) - clip.startSeconds),
       words: current,
       text: wrapWords(current.map((word) => word.word)),
     });
@@ -115,22 +118,54 @@ export function buildCaptionCues(words: TranscriptWord[], clip: ClipCandidate): 
 
   for (const word of inside) {
     const previous = current.at(-1);
-    const gap = previous ? word.start - previous.end : 0;
+    const latestEnd=current.length?Math.max(...current.map(item=>item.end)):word.start;
+    const gap = word.start-latestEnd;
     const projected = [...current, word];
     const text = projected.map((item) => item.word).join(' ');
     const duration = projected.at(-1)!.end - projected[0].start;
     const shouldBreak =
       current.length >= 5 ||
       text.length > 30 ||
-      duration > 2.05 ||
+      duration > 2.35 ||
       (previous && /[.!?…]$/.test(previous.word.trim())) ||
       (gap > 0.33 && current.length >= 2);
 
-    if (shouldBreak) flush();
+    // Coincident/overlapping Whisper word times are legal. Keep those
+    // spoken tokens together rather than creating a zero-length subtitle.
+    if (shouldBreak && gap>=0 && (!previous || word.start>previous.start)) {
+      // Avoid stranded articles/prepositions when a hard length limit splits a phrase.
+      // Do not pull a connector across a sizeable pause or sentence boundary.
+      if(current.length>=3 && previous && gap<=.33 && connector(previous.word) &&
+        !/[.!?…]$/.test(previous.word.trim())) {
+        const carry=current.pop()!;
+        flush();
+        current.push(carry);
+      } else flush();
+    }
     current.push(word);
   }
   flush();
-  return cues.filter((cue) => cue.end > cue.start);
+  // An isolated instantaneous word has no interval to animate; merge its
+  // text into the closest actual timed speech instead of dropping it.
+  const joined:CaptionCue[]=[];
+  let pending:TranscriptWord[]=[];
+  for(const cue of cues){
+    if(cue.end<=cue.start){
+      pending.push(...cue.words);
+      continue;
+    }
+    const group=[...pending,...cue.words];pending=[];
+    joined.push({...cue,words:group,text:wrapWords(group.map(w=>w.word))});
+  }
+  if(pending.length && joined.length){
+    const last=joined.at(-1)!;
+    last.words.push(...pending);last.text=wrapWords(last.words.map(w=>w.word));
+  }
+  return joined.map((cue,index,all)=>{
+    const next=all[index+1]?.start ?? clip.endSeconds-clip.startSeconds;
+    const hold=/[.!?…]$/.test(cue.words.at(-1)!.word) ? .15 : .12;
+    return {...cue,end:Math.max(cue.end,Math.min(next,cue.end+hold))};
+  });
 }
 
 function mapSourceToOutput(sourceTime: number, plan: MagicEditPlan): number {
@@ -153,16 +188,18 @@ export function buildMagicEditPlan(
   clip: ClipCandidate,
   platform: PlatformTarget = 'tiktok',
 ): MagicEditPlan {
-  const inside = transcript.words.filter(
-    (word) => word.end > clip.startSeconds && word.start < clip.endSeconds,
-  );
+  const inside = transcript.words.filter(word=>word.word.trim()&&Number.isFinite(word.start)&&Number.isFinite(word.end)&&
+    word.end>=word.start&&word.end>clip.startSeconds&&word.start<clip.endSeconds).sort((a,b)=>a.start-b.start);
 
   const cutRanges: Array<{ start: number; end: number }> = [];
-  for (let i = 1; i < inside.length && cutRanges.length < 8; i += 1) {
-    const previous = inside[i - 1];
-    const current = inside[i];
-    const gap = current.start - previous.end;
-    if (gap < 0.9) continue;
+  let frontier=inside[0];
+  for (let i=1;i<inside.length && cutRanges.length<8;i+=1){
+    const previous=frontier;
+    const current=inside[i];
+    const gap=current.start-previous.end;
+    if(current.end>frontier.end) frontier=current;
+    if(gap<.9) continue; // Never cut inside any overlapping spoken interval.
+
 
     // Preserve a short delivery beat at the end of a sentence or before a payoff.
     const sentenceBeat = /[.!?…]$/.test(previous.word.trim());
@@ -242,44 +279,53 @@ function captionPalette(style: CaptionStyle) {
 // treating every glyph as a full em. Conservative reserves include outlines.
 function glyphUnits(line: string): number {
   return [...line.replace(/\{[^}]+\}/g,'')].reduce((sum,ch) => sum + (
-    /[ilI1.,!:' ]/.test(ch) ? .46 : /[MWmw@%&]/.test(ch) ? 1.05 :
+    /[ilI1.,!:' ]/.test(ch) ? .46 : /[MWmw@%&]/.test(ch) ? 1.05 : /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(ch) ? 1.1 :
     /[A-ZÁÉÍÓÚÑ]/.test(ch) ? .9 : /[\p{L}\p{N}]/u.test(ch) ? .76 : 1.15
   ),0);
 }
 
-function fitCaptionFont(cue: CaptionCue, style: CaptionStyle, role: EditorialRole, maxWidth: number): number {
+function fitCaptionFont(cue: CaptionCue, style: CaptionStyle, role: EditorialRole, maxWidth: number, maxHeight: number): number {
   const longest = Math.max(...cue.text.split('\\N').map(glyphUnits));
-  // Conservative advance (one em per glyph); leave a margin for outline and pulse.
-  const maxFont = Math.floor((maxWidth - 48) / Math.max(1, longest));
+  // Reserve proportional width and the full two-line reading height, including outline.
+  const maxFont = Math.floor(Math.min((maxWidth - 48) / Math.max(1, longest),(maxHeight-18)/(1.22*cue.text.split('\\N').length)));
   return Math.max(12, Math.min(maxFont, captionPalette(style).fontSize + (role === 'PUNCHLINE' ? 12 : role === 'DIALOGUE' ? 0 : 6)));
 }
 
-function semanticPhrase(cue: CaptionCue, terms: string[], style: CaptionStyle, activeIndex?: number): string {
-  const palette = captionPalette(style);
-  const tokens = emphasisTokens(terms);
-  return wrapTokens(cue.words.map((word, i) => {
-    const safe = escapeAss(word.word);
-    if (i === activeIndex) return `{\\c${palette.accent}\\b1}${safe}{\\c&H00FFFFFF\\b1}`;
-    if (!tokens.has(normalizeWord(word.word))) return safe;
-    return `{\\c${palette.accent}\\b1}${safe}{\\c&H00FFFFFF\\b1}`;
+interface KineticRange { start:number;end:number;activeIndex?:number;spokenThrough:number; }
+function semanticPhrase(cue: CaptionCue, terms: string[], style: CaptionStyle, range: KineticRange, role: EditorialRole): string {
+  const palette=captionPalette(style);
+  const tokens=emphasisTokens(terms);
+  // All words remain legible and occupy the same slots. For a meaningful
+  // phrase, upcoming words stay neutral until their own spoken beat.
+  const build=role!=='DIALOGUE' && cue.words.length>=3 && cue.end-cue.start>=.8;
+  return wrapTokens(cue.words.map((word,i)=>{
+    const safe=escapeAss(word.word);
+    if(i===range.activeIndex || i<=range.spokenThrough && tokens.has(normalizeWord(word.word)))
+      return `{\\c${palette.accent}\\b1}${safe}{\\c&H00FFFFFF\\b1}`;
+    if(build && i>range.spokenThrough) return `{\\c&H00D7D7D7}${safe}{\\c&H00FFFFFF}`;
+    return safe;
   }));
 }
 
-/** Word-level highlight events use the original timing, not invented durations. */
-export function kineticRanges(cue: CaptionCue, clip: ClipCandidate, plan: MagicEditPlan): Array<{ start: number; end: number; activeIndex?: number }> {
+/** Word-level accents and holds use the real edit-mapped speech clock. */
+export function kineticRanges(cue: CaptionCue, clip: ClipCandidate, plan: MagicEditPlan): KineticRange[] {
   const cueStart = mapSourceToOutput(clip.startSeconds + cue.start, plan);
   const cueEnd = mapSourceToOutput(clip.startSeconds + cue.end, plan);
-  const result: Array<{ start: number; end: number; activeIndex?: number }> = [];
-  let cursor = cueStart;
+  const result: KineticRange[] = [];
+  let cursor=cueStart;
+  let spokenThrough=-1;
   for (const [activeIndex, word] of cue.words.entries()) {
-    const start = Math.max(cursor, cueStart, mapSourceToOutput(word.start, plan));
-    const end = Math.min(cueEnd, mapSourceToOutput(word.end, plan));
-    if (end <= start + 0.03) continue;
-    if (start > cursor + 0.03) result.push({ start: cursor, end: start });
-    result.push({ start, end, activeIndex });
-    cursor = end;
+    const start=Math.min(cueEnd,Math.max(cursor,cueStart,mapSourceToOutput(word.start,plan)));
+    const end=Math.min(cueEnd,mapSourceToOutput(word.end,plan));
+    if(end<=start+.03) {
+      if(start>cursor+.03) result.push({start:cursor,end:start,spokenThrough});
+      cursor=start;spokenThrough=activeIndex;continue;
+    }
+    if(start>cursor+.03) result.push({start:cursor,end:start,spokenThrough});
+    result.push({start,end,activeIndex,spokenThrough:activeIndex});
+    cursor=end;spokenThrough=activeIndex;
   }
-  if (cueEnd > cursor + 0.03) result.push({ start: cursor, end: cueEnd });
+  if(cueEnd>cursor+.03) result.push({start:cursor,end:cueEnd,spokenThrough});
   return result;
 }
 
@@ -337,7 +383,7 @@ function roleY(composition: CompositionPlan, role: EditorialRole): number {
 function punchExpression(plan: MagicEditPlan): string | undefined {
   if (!plan.punchIns.length) return undefined;
   const events = plan.punchIns.map(({ start, end }) =>
-    `if(between(on/30,${start.toFixed(3)},${end.toFixed(3)}),max(0,min(1,min((on/30-${start.toFixed(3)})/0.18,(${end.toFixed(3)}-on/30)/0.18))),0)`,
+    `if(between(on/30,${start.toFixed(3)},${end.toFixed(3)}),(0.5-0.5*cos(PI*max(0,min(1,min((on/30-${start.toFixed(3)})/0.22,(${end.toFixed(3)}-on/30)/0.24))))),0)`,
   );
   return events.reduce((acc, event) => acc ? `max(${acc},${event})` : event, '');
 }
@@ -375,8 +421,13 @@ export function buildRenderArgs(
     filters.push(
       `[0:v]trim=start=${start.toFixed(3)}:end=${end.toFixed(3)},setpts=PTS-STARTPTS[sv${index}]`,
     );
+    const seamDuration=end-start;
+    const fades=seamDuration>=.1 ? [
+      ...(index>0 ? ['afade=t=in:st=0:d=0.02'] : []),
+      ...(index<plan.segments.length-1 ? [`afade=t=out:st=${(seamDuration-.02).toFixed(3)}:d=0.02`] : []),
+    ] : [];
     filters.push(
-      `[0:a]atrim=start=${start.toFixed(3)}:end=${end.toFixed(3)},asetpts=PTS-STARTPTS[sa${index}]`,
+      `[0:a]atrim=start=${start.toFixed(3)}:end=${end.toFixed(3)},asetpts=PTS-STARTPTS${fades.length?','+fades.join(','):''}[sa${index}]`,
     );
     pairs.push(`[sv${index}][sa${index}]`);
   });
@@ -442,8 +493,14 @@ export async function verifyRenderedMp4(file: string, expectedSeconds: number, s
     throw new Error('MP4 generado no cumple duración, resolución o códecs esperados');
   }
   // Decode both streams with bounded FFmpeg threading; nonzero exit rejects corrupt media.
-  await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-xerror',
-    '-threads', '1', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], signal);
+  const report=await run('ffmpeg',['-hide_banner','-nostats','-loglevel','info','-xerror',
+    '-threads','1','-i',file,'-map','0:v:0','-map','0:a:0',
+    '-af','ebur128=peak=true:framelog=verbose','-f','null','-'],signal);
+  // AAC can raise peaks; inspect the decoded stream during the mandatory
+  // integrity pass. Allow silence, but reject audible encoding overshoot.
+  const peak=report.match(/True peak:\s*Peak:\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dBFS/i);
+  if(!peak) throw new Error('No se pudo verificar el pico real del audio decodificado');
+  if(Number(peak[1]) > .2) throw new Error('MP4 generado supera el pico real de audio permitido');
 }
 
 @Injectable()
@@ -513,7 +570,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         composition.hook.maxChars,
       );
       const hookMax = Math.max(...hook.text.split('\\N').map(glyphUnits));
-      const hookSize = Math.max(12, Math.min(hook.fontSize, Math.floor((composition.hook.maxWidth - 28) / Math.max(1, hookMax))));
+      const hookSize = Math.max(12, Math.min(hook.fontSize, Math.floor(Math.min((composition.hook.maxWidth-28)/Math.max(1,hookMax),(composition.subjectCorridor.top-composition.hook.y-18)/(1.22*hook.text.split('\\N').length)))));
       events.push(
         `Dialogue: 1,0:00:00.00,${assTime(hookEnd)},HydraHook,,0,0,0,,{\\an8\\pos(${composition.hook.x},${composition.hook.y})\\fs${hookSize}\\fad(100,160)}${hook.text}`,
       );
@@ -529,13 +586,13 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
       const end = mapSourceToOutput(sourceEnd, plan);
       if (end <= start + 0.04) continue;
       const y = roleY(composition, item.role);
-      const fontSize = fitCaptionFont(cue, style, item.role, composition.caption.maxWidth);
+      const fontSize = fitCaptionFont(cue,style,item.role,composition.caption.maxWidth,y-composition.subjectCorridor.bottom);
       const ranges = kineticRanges(cue, clip, plan);
       for (const range of ranges) {
         // Stable word highlights avoid flickering or moving the line from word to word.
-        const entry = item.role !== 'DIALOGUE' && range === ranges[0] && range.end-range.start >= .12
-          ? '\\fscx91\\fscy91\\t(0,100,\\fscx100\\fscy100)' : '';
-        events.push(`Dialogue: 0,${assTime(range.start)},${assTime(range.end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})\\fs${fontSize}\\bord${palette.outline}\\shad${palette.shadow}${entry}}${semanticPhrase(cue, plan.emphasisTerms, style, range.activeIndex)}`);
+        const entry = item.role !== 'DIALOGUE' && range === ranges[0] && range.end-range.start >= .15
+          ? '\\fscx96\\fscy96\\t(0,100,0.65,\\fscx100\\fscy100)' : '';
+        events.push(`Dialogue: 0,${assTime(range.start)},${assTime(range.end)},${roleStyle(item.role)},,0,0,0,,{\\an2\\pos(${composition.caption.x},${y})\\fs${fontSize}\\bord${palette.outline}\\shad${palette.shadow}${entry}}${semanticPhrase(cue,plan.emphasisTerms,style,range,item.role)}`);
       }
       renderedCueCount += 1;
     }

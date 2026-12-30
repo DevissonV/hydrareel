@@ -51,16 +51,26 @@ function topicalTag(tag:string, words:string[]):boolean {
       t===w+'s'||w===t+'s'||t===w+'es'||w===t+'es');
 }
 
-export function validatePackaging(raw: unknown, transcript: Transcript, clip: ClipCandidate): ClipCandidate | undefined {
+function groundedTagSet(tags:string[],words:string[]):boolean {
+  const evidence=tags.filter(tag=>topicalTag(tag,words)).length;
+  return tags.length>=2 && evidence>=Math.max(2,Math.ceil(tags.length/2));
+}
+export function validatePackaging(raw: unknown, transcript: Transcript, clip: ClipCandidate, repairCachedTags=false): ClipCandidate | undefined {
   if(!raw || typeof raw!=='object') return;
   const x=raw as Record<string,unknown>;
   if(typeof x.title!=='string'||typeof x.hook!=='string'||typeof x.socialCaption!=='string'||
     !x.title.trim()||!x.hook.trim()||!x.socialCaption.trim()||!Array.isArray(x.hashtags)||!Array.isArray(x.emphasisTerms)) return;
   if(x.title.length>80 || x.hook.length>80 || x.socialCaption.length>300 || x.hashtags.length>5 || x.emphasisTerms.length>6 ||
     !x.hashtags.every(t=>typeof t==='string') || !x.emphasisTerms.every(t=>typeof t==='string')) return;
-  const hashtags=normalizeHashtags(x.hashtags as string[]);
+  let hashtags=normalizeHashtags(x.hashtags as string[]);
   const words=spokenWords(transcript,clip);
-  if(hashtags.length<3 || !hashtags.some(tag=>topicalTag(tag,words)) || genericBait(x.socialCaption)) return;
+  if(genericBait(x.socialCaption)) return;
+  if(!groundedTagSet(hashtags,words)){
+    if(!repairCachedTags) return;
+    // Trusted exact-transcript cache can retain its already-validated copy
+    // while outdated tags alone are repaired locally. No padding or paid retry.
+    hashtags=fallbackPackaging(transcript,clip).hashtags;
+  }
   const spoken=new Set(words.map(normalized));
   const emphasisTerms=(x.emphasisTerms as string[]).filter(term=>term.length<=40 && term.trim().split(/\s+/).every(word=>spoken.has(normalized(word))));
   const caption=plain(x.socialCaption);
@@ -78,7 +88,7 @@ export function repairSocialPackaging(transcript: Transcript, clip: ClipCandidat
   const caption=plain(clip.socialCaption);
   const duplicated=caption===plain(clip.hook)||caption===plain(clip.title)||caption===plain(words.join(' '))||genericBait(clip.socialCaption);
   return {...clip,
-    hashtags:tags.some(tag=>topicalTag(tag,words)) ? (tags.length>=3?tags:normalizeHashtags([...tags,...fallback.hashtags]).slice(0,3)) : fallback.hashtags,
+    hashtags:groundedTagSet(tags,words)?tags:fallback.hashtags,
     socialCaption:duplicated?fallback.socialCaption:clip.socialCaption,
   };
 }
